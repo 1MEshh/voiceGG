@@ -194,3 +194,70 @@ pub fn format_waybar_status(input: &WaybarStatusInput) -> WaybarModuleOutput {
         percentage,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_waybar_json_serialization_schema() {
+        let input = WaybarStatusInput {
+            master_volume: 85,
+            master_muted: false,
+            mic_muted: false,
+            mic_monitor_enabled: true,
+            chatmix: 0,
+            active_game: Some("Counter-Strike 2".to_string()),
+            active_game_preset: Some("game_cs2".to_string()),
+        };
+        let output = format_waybar_status(&input);
+        let json_str = serde_json::to_string(&output).expect("serialize waybar output");
+        assert!(!json_str.contains('\n'), "Waybar JSON must be single-line");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("parse serialized json");
+        assert_eq!(parsed["alt"], "active");
+        assert_eq!(parsed["percentage"], 85);
+        assert_eq!(parsed["class"], serde_json::json!(["active"]));
+        assert!(parsed["text"]
+            .as_str()
+            .unwrap()
+            .contains("Counter-Strike 2"));
+        assert!(parsed["tooltip"].as_str().unwrap().contains("game_cs2"));
+    }
+
+    #[test]
+    fn test_waybar_offline_fallback_serialization() {
+        let offline = WaybarModuleOutput::offline();
+        let parsed: serde_json::Value =
+            serde_json::to_value(&offline).expect("serialize offline output");
+        assert_eq!(parsed["alt"], "offline");
+        assert_eq!(parsed["percentage"], 0);
+        assert_eq!(parsed["class"], serde_json::json!(["offline"]));
+        assert!(parsed["text"].as_str().unwrap().contains("OFF"));
+        assert!(parsed["tooltip"].as_str().unwrap().contains("offline"));
+    }
+
+    #[test]
+    fn test_pango_xml_escaping() {
+        assert_eq!(
+            escape_pango("Tom & Jerry <1> \"Pro\" 'Mix'"),
+            "Tom &amp; Jerry &lt;1&gt; &quot;Pro&quot; &apos;Mix&apos;"
+        );
+
+        let input = WaybarStatusInput {
+            active_game: Some("Dungeons & Dragons <Online>".to_string()),
+            active_game_preset: Some("custom_\"rpg\"".to_string()),
+            ..Default::default()
+        };
+        let output = format_waybar_status(&input);
+        assert!(output.text.contains("Dungeons &amp; Dragons &lt;Online&gt;"));
+        assert!(!output.text.contains('<'));
+        assert!(output
+            .tooltip
+            .contains("Game Preset: custom_&quot;rpg&quot;"));
+        assert!(output
+            .tooltip
+            .contains("Active Game: Dungeons &amp; Dragons &lt;Online&gt;"));
+    }
+}
