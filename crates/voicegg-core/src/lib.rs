@@ -9,6 +9,7 @@ pub mod dsp_types;
 pub mod error;
 pub mod preset;
 pub mod theme;
+pub mod waybar;
 
 pub use channel::ChannelId;
 pub use config::{calculate_chatmix_volume, AppRouteRule, VoiceggConfig};
@@ -20,3 +21,4 @@ pub use dsp_types::{
 pub use error::{CoreError, Result};
 pub use preset::{Preset, PresetCategory};
 pub use theme::{ChannelTheme, ThemeConfig};
+pub use waybar::{escape_pango, WaybarModuleOutput, WaybarStatusInput};
