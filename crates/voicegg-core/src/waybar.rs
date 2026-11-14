@@ -1,5 +1,7 @@
 //! Waybar custom module JSON formatting and Pango markup helpers.
 
+use crate::channel::ChannelId;
+use crate::config::calculate_chatmix_volume;
 use serde::{Deserialize, Serialize};
 
 /// JSON payload expected by Waybar's `custom/*` module (`return-type: "json"`).
@@ -79,4 +81,116 @@ pub fn escape_pango(input: &str) -> String {
         }
     }
     escaped
+}
+
+/// Formats a [`WaybarStatusInput`] snapshot into a [`WaybarModuleOutput`] payload.
+#[must_use]
+pub fn format_waybar_status(input: &WaybarStatusInput) -> WaybarModuleOutput {
+    let master_vol = input.master_volume.min(150);
+    let percentage = if input.master_muted {
+        0
+    } else {
+        master_vol.min(100)
+    };
+
+    let chatmix = input.chatmix.clamp(-100, 100);
+    let game_ratio = calculate_chatmix_volume(ChannelId::Game, 100, chatmix);
+    let chat_ratio = calculate_chatmix_volume(ChannelId::Chat, 100, chatmix);
+
+    let vol_icon = if input.master_muted {
+        "󰝟"
+    } else if master_vol == 0 {
+        "󰕿"
+    } else if master_vol <= 50 {
+        "󰖀"
+    } else {
+        "󰕾"
+    };
+
+    let mic_icon = if input.mic_muted { "󰍭" } else { "󰍬" };
+
+    let mut text = if input.master_muted {
+        format!("{vol_icon} MUTED | {mic_icon}")
+    } else {
+        format!("{vol_icon} {master_vol}% | {mic_icon}")
+    };
+
+    if input.mic_monitor_enabled {
+        text.push_str(" 󰋋");
+    }
+
+    let active_game_trimmed = input
+        .active_game
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(game) = active_game_trimmed {
+        text.push_str(&format!(" [󰊴 {}]", escape_pango(game)));
+    }
+
+    let mut classes = Vec::with_capacity(2);
+    if input.master_muted {
+        classes.push("muted".to_string());
+    } else if master_vol > 100 {
+        classes.push("critical".to_string());
+    } else {
+        classes.push("active".to_string());
+    }
+    if input.mic_muted {
+        classes.push("mic-muted".to_string());
+    }
+
+    let alt = if input.master_muted {
+        "muted"
+    } else if master_vol > 100 {
+        "critical"
+    } else if input.mic_muted {
+        "mic-muted"
+    } else {
+        "active"
+    }
+    .to_string();
+
+    let master_state = if input.master_muted {
+        "MUTED"
+    } else if master_vol > 100 {
+        "BOOST"
+    } else {
+        "ACTIVE"
+    };
+    let mic_state = if input.mic_muted { "MUTED" } else { "ACTIVE" };
+    let monitor_state = if input.mic_monitor_enabled { "ON" } else { "OFF" };
+    let preset_label = input
+        .active_game_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("game_flat");
+
+    let chatmix_label = if chatmix == 0 {
+        "0".to_string()
+    } else {
+        format!("{chatmix:+}")
+    };
+
+    let mut tooltip_lines = vec![
+        "VoiceGG — Sonar for Linux".to_string(),
+        format!("Master: {master_vol}% [{master_state}]"),
+        format!("Mic: {mic_state} | Monitor: {monitor_state}"),
+        format!("ChatMix: {chatmix_label} (Game {game_ratio}% / Chat {chat_ratio}%)"),
+        format!("Game Preset: {}", escape_pango(preset_label)),
+    ];
+
+    if let Some(game) = active_game_trimmed {
+        tooltip_lines.push(format!("Active Game: {}", escape_pango(game)));
+    }
+
+    WaybarModuleOutput {
+        text,
+        alt,
+        tooltip: tooltip_lines.join("\n"),
+        class: classes,
+        percentage,
+    }
 }
