@@ -260,4 +260,80 @@ mod tests {
             .tooltip
             .contains("Active Game: Dungeons &amp; Dragons &lt;Online&gt;"));
     }
+
+    #[test]
+    fn test_waybar_mute_state_icons_and_css_classes() {
+        let master_muted = format_waybar_status(&WaybarStatusInput {
+            master_volume: 90,
+            master_muted: true,
+            mic_muted: false,
+            ..Default::default()
+        });
+        assert!(master_muted.text.starts_with("󰝟 MUTED | 󰍬"));
+        assert_eq!(master_muted.percentage, 0);
+        assert_eq!(master_muted.alt, "muted");
+        assert_eq!(master_muted.class, vec!["muted"]);
+
+        let both_muted = format_waybar_status(&WaybarStatusInput {
+            master_volume: 60,
+            master_muted: true,
+            mic_muted: true,
+            ..Default::default()
+        });
+        assert!(both_muted.text.contains("󰝟 MUTED | 󰍭"));
+        assert_eq!(both_muted.class, vec!["muted", "mic-muted"]);
+
+        let mic_only_muted = format_waybar_status(&WaybarStatusInput {
+            master_volume: 40,
+            master_muted: false,
+            mic_muted: true,
+            ..Default::default()
+        });
+        assert!(mic_only_muted.text.starts_with("󰖀 40% | 󰍭"));
+        assert_eq!(mic_only_muted.alt, "mic-muted");
+        assert_eq!(mic_only_muted.class, vec!["active", "mic-muted"]);
+
+        let boosted = format_waybar_status(&WaybarStatusInput {
+            master_volume: 135,
+            master_muted: false,
+            mic_muted: false,
+            mic_monitor_enabled: true,
+            ..Default::default()
+        });
+        assert!(boosted.text.starts_with("󰕾 135% | 󰍬 󰋋"));
+        assert_eq!(boosted.percentage, 100);
+        assert_eq!(boosted.alt, "critical");
+        assert_eq!(boosted.class, vec!["critical"]);
+        assert!(boosted.tooltip.contains("135% [BOOST]"));
+    }
+
+    #[test]
+    fn test_waybar_chatmix_and_volume_clamping() {
+        let full_game = format_waybar_status(&WaybarStatusInput {
+            chatmix: i8::MIN,
+            ..Default::default()
+        });
+        assert!(full_game
+            .tooltip
+            .contains("ChatMix: -100 (Game 100% / Chat 0%)"));
+
+        let full_chat = format_waybar_status(&WaybarStatusInput {
+            chatmix: i8::MAX,
+            ..Default::default()
+        });
+        assert!(full_chat
+            .tooltip
+            .contains("ChatMix: +100 (Game 0% / Chat 100%)"));
+
+        let neutral = format_waybar_status(&WaybarStatusInput {
+            master_volume: 200,
+            chatmix: 0,
+            ..Default::default()
+        });
+        assert!(neutral.text.starts_with("󰕾 150%"));
+        assert_eq!(neutral.percentage, 100);
+        assert!(neutral
+            .tooltip
+            .contains("ChatMix: 0 (Game 100% / Chat 100%)"));
+    }
 }
