@@ -73,12 +73,12 @@ executables = ["minecraft-launcher", "javaw.exe"]
 
 [games.deadlock]
 name = "Deadlock"
-preset = "game_cs2"
+preset = "game_deadlock"
 executables = ["project8.exe", "deadlock.exe", "project8"]
 
 [games.marvelrivals]
 name = "Marvel Rivals"
-preset = "game_overwatch2"
+preset = "game_marvel_rivals"
 executables = ["MarvelRivals.exe", "marvelrivals.exe"]
 
 

@@ -325,7 +325,7 @@ mod tests {
         let game = matched.unwrap();
         assert_eq!(game.id, "deadlock");
         assert_eq!(game.name, "Deadlock");
-        assert_eq!(game.preset_id, "game_cs2");
+        assert_eq!(game.preset_id, "game_deadlock");
 
         let matched_native = detector.match_executable(
             "project8",
@@ -346,7 +346,7 @@ mod tests {
         let game = matched.unwrap();
         assert_eq!(game.id, "marvelrivals");
         assert_eq!(game.name, "Marvel Rivals");
-        assert_eq!(game.preset_id, "game_overwatch2");
+        assert_eq!(game.preset_id, "game_marvel_rivals");
     }
 
     #[test]
