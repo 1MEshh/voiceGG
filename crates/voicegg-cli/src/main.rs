@@ -2,8 +2,10 @@
 
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
-use voicegg_core::ChannelId;
-use voicegg_ipc::{IpcClient, IpcRequest, IpcResponse};
+use voicegg_core::{
+    format_waybar_status, ChannelId, WaybarModuleOutput, WaybarStatusInput,
+};
+use voicegg_ipc::{IpcClient, IpcRequest, IpcResponse, SystemStatus};
 
 #[derive(Parser)]
 #[command(name = "voicegg")]
@@ -26,6 +28,9 @@ enum Commands {
         /// Output formatted as JSON.
         #[arg(long)]
         json: bool,
+        /// Output formatted as single-line Waybar custom module JSON.
+        #[arg(long)]
+        waybar: bool,
     },
     /// Emergency panic reset of all virtual audio devices.
     Panic,
@@ -153,6 +158,19 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::Status { json, waybar: true } = command {
+        let _ = json;
+        let output = match IpcClient::connect_default().await {
+            Ok(mut client) => match client.request(IpcRequest::GetStatus).await {
+                Ok(IpcResponse::Status(status)) => status_to_waybar(&status),
+                _ => WaybarModuleOutput::offline(),
+            },
+            Err(_) => WaybarModuleOutput::offline(),
+        };
+        println!("{}", serde_json::to_string(&output)?);
+        return Ok(());
+    }
+
     let mut client = match IpcClient::connect_default().await {
         Ok(c) => c,
         Err(e) => {
@@ -162,7 +180,7 @@ async fn main() -> Result<()> {
 
     match command {
         Commands::Panic | Commands::JanitorWatch { .. } => unreachable!(),
-        Commands::Status { json } => match client.request(IpcRequest::GetStatus).await? {
+        Commands::Status { json, waybar: _ } => match client.request(IpcRequest::GetStatus).await? {
             IpcResponse::Status(status) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&status)?);
@@ -367,6 +385,39 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn status_to_waybar(status: &SystemStatus) -> WaybarModuleOutput {
+    let master_volume = status
+        .config
+        .volumes
+        .get(&ChannelId::Master)
+        .copied()
+        .unwrap_or(100);
+    let master_muted = status
+        .config
+        .muted
+        .get(&ChannelId::Master)
+        .copied()
+        .unwrap_or(false);
+    let mic_muted = status
+        .config
+        .muted
+        .get(&ChannelId::Mic)
+        .copied()
+        .unwrap_or(false);
+
+    let input = WaybarStatusInput {
+        master_volume,
+        master_muted,
+        mic_muted,
+        mic_monitor_enabled: status.mic_monitor_enabled,
+        chatmix: status.config.chatmix,
+        active_game: status.active_game.clone(),
+        active_game_preset: status.config.active_presets.get(&ChannelId::Game).cloned(),
+    };
+
+    format_waybar_status(&input)
 }
 
 fn run_janitor_watch(phys_sink: Option<String>, phys_source: Option<String>) -> Result<()> {
