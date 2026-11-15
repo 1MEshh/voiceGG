@@ -588,4 +588,66 @@ mod tests {
             _ => panic!("Expected Ctl"),
         }
     }
+
+    #[test]
+    fn test_status_flag_parsing() {
+        let default_status = Cli::try_parse_from(["voicegg", "status"]).expect("Parse failed");
+        match default_status.command {
+            Some(Commands::Status { json, waybar }) => {
+                assert!(!json);
+                assert!(!waybar);
+            }
+            _ => panic!("Expected Status"),
+        }
+
+        let json_status =
+            Cli::try_parse_from(["voicegg", "status", "--json"]).expect("Parse failed");
+        match json_status.command {
+            Some(Commands::Status { json, waybar }) => {
+                assert!(json);
+                assert!(!waybar);
+            }
+            _ => panic!("Expected Status"),
+        }
+
+        let waybar_status =
+            Cli::try_parse_from(["voicegg", "status", "--waybar"]).expect("Parse failed");
+        match waybar_status.command {
+            Some(Commands::Status { json, waybar }) => {
+                assert!(!json);
+                assert!(waybar);
+            }
+            _ => panic!("Expected Status"),
+        }
+    }
+
+    #[test]
+    fn test_status_to_waybar_conversion() {
+        let mut config = voicegg_core::VoiceggConfig::default();
+        config.volumes.insert(ChannelId::Master, 72);
+        config.muted.insert(ChannelId::Mic, true);
+        config.chatmix = -25;
+        config
+            .active_presets
+            .insert(ChannelId::Game, "game_cs2".to_string());
+
+        let status = SystemStatus {
+            config,
+            devices: Vec::new(),
+            streams: Vec::new(),
+            active_game: Some("Counter-Strike 2".to_string()),
+            capabilities: voicegg_core::PluginCapabilities::default(),
+            mic_monitor_enabled: true,
+            mic_monitor_volume: 50,
+        };
+
+        let output = status_to_waybar(&status);
+        assert_eq!(output.percentage, 72);
+        assert_eq!(output.alt, "mic-muted");
+        assert_eq!(output.class, vec!["active", "mic-muted"]);
+        assert!(output.text.contains("72%"));
+        assert!(output.text.contains("Counter-Strike 2"));
+        assert!(output.tooltip.contains("game_cs2"));
+        assert!(output.tooltip.contains("ChatMix: -25"));
+    }
 }
