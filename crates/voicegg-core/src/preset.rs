@@ -228,6 +228,20 @@ impl Preset {
                 &["minecraft", "sandbox", "cues", "mining"],
                 [1.0, 1.5, 1.0, 0.5, 1.0, 2.0, 3.0, 2.5, 1.5, 0.5],
             ),
+            Self::create_game_preset(
+                "game_deadlock",
+                "Deadlock",
+                "Zipline, ability cooldown cues, and third-person lane footstep clarity for Deadlock",
+                &["deadlock", "moba", "shooter", "cues", "fps"],
+                [-2.5, -1.0, 0.0, 1.0, 2.0, 3.5, 4.0, 3.0, 1.5, 0.0],
+            ),
+            Self::create_game_preset(
+                "game_marvel_rivals",
+                "Marvel Rivals",
+                "Tames teamfight explosion low-end while lifting ultimate callouts and flanker footsteps",
+                &["marvel_rivals", "hero_shooter", "cues", "footsteps"],
+                [-1.5, -0.5, 0.5, 1.0, 2.5, 3.5, 4.5, 3.0, 1.5, 0.0],
+            ),
             // Chat Presets
             Self::create_chat_preset(
                 "chat_flat",
@@ -611,6 +625,21 @@ mod tests {
         let finals = Preset::get_preset_by_id("game_finals").expect("game_finals preset missing");
         assert_eq!(finals.category, PresetCategory::Game);
         assert!(finals.tags.contains(&"finals".to_string()));
+    }
+
+    #[test]
+    fn test_lookup_deadlock_and_marvel_rivals_presets() {
+        let deadlock =
+            Preset::get_preset_by_id("game_deadlock").expect("game_deadlock preset missing");
+        assert_eq!(deadlock.category, PresetCategory::Game);
+        assert!(deadlock.tags.contains(&"deadlock".to_string()));
+        assert!(deadlock.validate().is_ok());
+
+        let rivals = Preset::get_preset_by_id("game_marvel_rivals")
+            .expect("game_marvel_rivals preset missing");
+        assert_eq!(rivals.category, PresetCategory::Game);
+        assert!(rivals.tags.contains(&"marvel_rivals".to_string()));
+        assert!(rivals.validate().is_ok());
     }
 
     #[test]
