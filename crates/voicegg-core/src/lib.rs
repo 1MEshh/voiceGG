@@ -21,4 +21,7 @@ pub use dsp_types::{
 pub use error::{CoreError, Result};
 pub use preset::{Preset, PresetCategory};
 pub use theme::{ChannelTheme, ThemeConfig};
-pub use waybar::{escape_pango, format_waybar_status, WaybarModuleOutput, WaybarStatusInput};
+pub use waybar::{
+    escape_pango, format_waybar_status, WaybarChannelLevel, WaybarModuleOutput,
+    WaybarStatusInput,
+};

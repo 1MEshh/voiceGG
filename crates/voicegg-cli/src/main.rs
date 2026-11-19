@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use voicegg_core::{
-    format_waybar_status, ChannelId, WaybarModuleOutput, WaybarStatusInput,
+    format_waybar_status, ChannelId, WaybarChannelLevel, WaybarModuleOutput, WaybarStatusInput,
 };
 use voicegg_ipc::{IpcClient, IpcRequest, IpcResponse, SystemStatus};
 
@@ -407,6 +407,17 @@ fn status_to_waybar(status: &SystemStatus) -> WaybarModuleOutput {
         .copied()
         .unwrap_or(false);
 
+    let channel_levels = status
+        .config
+        .volumes
+        .iter()
+        .map(|(&channel, &volume)| WaybarChannelLevel {
+            channel,
+            volume,
+            muted: status.config.muted.get(&channel).copied().unwrap_or(false),
+        })
+        .collect();
+
     let input = WaybarStatusInput {
         master_volume,
         master_muted,
@@ -415,6 +426,7 @@ fn status_to_waybar(status: &SystemStatus) -> WaybarModuleOutput {
         chatmix: status.config.chatmix,
         active_game: status.active_game.clone(),
         active_game_preset: status.config.active_presets.get(&ChannelId::Game).cloned(),
+        channel_levels,
     };
 
     format_waybar_status(&input)

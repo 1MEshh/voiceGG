@@ -33,6 +33,17 @@ impl WaybarModuleOutput {
     }
 }
 
+/// Per-channel volume and mute entry rendered in the Waybar tooltip breakdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaybarChannelLevel {
+    /// Target audio channel.
+    pub channel: ChannelId,
+    /// Channel volume percentage (0..=150).
+    pub volume: u8,
+    /// Whether the channel is muted.
+    pub muted: bool,
+}
+
 /// Snapshot of VoiceGG daemon state used to render a Waybar module payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaybarStatusInput {
@@ -50,6 +61,8 @@ pub struct WaybarStatusInput {
     pub active_game: Option<String>,
     /// Active EQ preset identifier on the Game channel, if any.
     pub active_game_preset: Option<String>,
+    /// Optional per-channel volume and mute breakdown for the tooltip.
+    pub channel_levels: Vec<WaybarChannelLevel>,
 }
 
 impl Default for WaybarStatusInput {
@@ -62,6 +75,7 @@ impl Default for WaybarStatusInput {
             chatmix: 0,
             active_game: None,
             active_game_preset: None,
+            channel_levels: Vec::new(),
         }
     }
 }
@@ -186,12 +200,46 @@ pub fn format_waybar_status(input: &WaybarStatusInput) -> WaybarModuleOutput {
         tooltip_lines.push(format!("Active Game: {}", escape_pango(game)));
     }
 
+    if !input.channel_levels.is_empty() {
+        let mut sorted = input.channel_levels.clone();
+        sorted.sort_by_key(|entry| channel_sort_rank(entry.channel));
+        tooltip_lines.push("Channels:".to_string());
+        for entry in sorted {
+            let vol = entry.volume.min(150);
+            if entry.muted {
+                tooltip_lines.push(format!(
+                    "  {}: {}% [MUTED]",
+                    escape_pango(entry.channel.display_name()),
+                    vol
+                ));
+            } else {
+                tooltip_lines.push(format!(
+                    "  {}: {}%",
+                    escape_pango(entry.channel.display_name()),
+                    vol
+                ));
+            }
+        }
+    }
+
     WaybarModuleOutput {
         text,
         alt,
         tooltip: tooltip_lines.join("\n"),
         class: classes,
         percentage,
+    }
+}
+
+const fn channel_sort_rank(channel: ChannelId) -> u8 {
+    match channel {
+        ChannelId::Master => 0,
+        ChannelId::Game => 1,
+        ChannelId::Chat => 2,
+        ChannelId::Media => 3,
+        ChannelId::Aux => 4,
+        ChannelId::Mic => 5,
+        ChannelId::StreamMix => 6,
     }
 }
 
@@ -209,6 +257,7 @@ mod tests {
             chatmix: 0,
             active_game: Some("Counter-Strike 2".to_string()),
             active_game_preset: Some("game_cs2".to_string()),
+            ..Default::default()
         };
         let output = format_waybar_status(&input);
         let json_str = serde_json::to_string(&output).expect("serialize waybar output");
@@ -335,5 +384,44 @@ mod tests {
         assert!(neutral
             .tooltip
             .contains("ChatMix: 0 (Game 100% / Chat 100%)"));
+    }
+
+    #[test]
+    fn test_waybar_tooltip_channel_volume_breakdown() {
+        let input = WaybarStatusInput {
+            master_volume: 90,
+            mic_muted: true,
+            channel_levels: vec![
+                WaybarChannelLevel {
+                    channel: ChannelId::Mic,
+                    volume: 100,
+                    muted: true,
+                },
+                WaybarChannelLevel {
+                    channel: ChannelId::Game,
+                    volume: 85,
+                    muted: false,
+                },
+                WaybarChannelLevel {
+                    channel: ChannelId::Master,
+                    volume: 90,
+                    muted: false,
+                },
+                WaybarChannelLevel {
+                    channel: ChannelId::Chat,
+                    volume: 180,
+                    muted: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let output = format_waybar_status(&input);
+        let expected_section = "Channels:\n  Master: 90%\n  Game: 85%\n  Chat: 150%\n  Mic: 100% [MUTED]";
+        assert!(
+            output.tooltip.contains(expected_section),
+            "Unexpected tooltip:\n{}",
+            output.tooltip
+        );
     }
 }
