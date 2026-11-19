@@ -350,6 +350,48 @@ mod tests {
     }
 
     #[test]
+    fn test_match_helldivers2() {
+        let detector = GameDetector::new();
+        let matched = detector.match_executable(
+            "helldivers2.exe",
+            "Z:\\SteamLibrary\\steamapps\\common\\Helldivers 2\\bin\\helldivers2.exe",
+        );
+        assert!(matched.is_some());
+        let game = matched.unwrap();
+        assert_eq!(game.id, "helldivers2");
+        assert_eq!(game.name, "Helldivers 2");
+        assert_eq!(game.preset_id, "game_immersive");
+    }
+
+    #[test]
+    fn test_match_cyberpunk2077() {
+        let detector = GameDetector::new();
+        let matched = detector.match_executable(
+            "wine64-preloader",
+            "Z:\\SteamLibrary\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe\0--launcher-skip",
+        );
+        assert!(matched.is_some());
+        let game = matched.unwrap();
+        assert_eq!(game.id, "cyberpunk");
+        assert_eq!(game.name, "Cyberpunk 2077");
+        assert_eq!(game.preset_id, "game_immersive");
+    }
+
+    #[test]
+    fn test_match_elden_ring() {
+        let detector = GameDetector::new();
+        let matched = detector.match_executable(
+            "eldenring.exe",
+            "Z:\\SteamLibrary\\steamapps\\common\\ELDEN RING\\Game\\eldenring.exe",
+        );
+        assert!(matched.is_some());
+        let game = matched.unwrap();
+        assert_eq!(game.id, "eldenring");
+        assert_eq!(game.name, "Elden Ring");
+        assert_eq!(game.preset_id, "game_immersive");
+    }
+
+    #[test]
     fn test_no_match_for_browser() {
         let detector = GameDetector::new();
         let matched = detector.match_executable("firefox", "/usr/lib/firefox/firefox");
