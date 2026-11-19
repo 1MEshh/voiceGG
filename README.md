@@ -144,29 +144,23 @@ Studio-grade microphone processing suite running directly inside the PipeWire au
 VoiceGG runs unobtrusively in your desktop environment. Closing the main window minimizes to the system tray, keeping your audio routed seamlessly in the background.
 
 ### Waybar Status Bar Module
-VoiceGG includes an official status query script and ready-to-use custom module for Waybar users:
+`voicegg` provides native, zero-dependency Waybar JSON output via `voicegg status --waybar` (including a safe `offline` fallback when the daemon is stopped, Pango XML escaping, and channel breakdown tooltips):
 
-1. **Install helper script**:
-```bash
-cp packaging/waybar/waybar-voicegg.sh ~/.local/bin/
-chmod +x ~/.local/bin/waybar-voicegg.sh
-```
-
-2. **Add custom module to `~/.config/waybar/config.jsonc`**:
+1. **Add custom module to `~/.config/waybar/config.jsonc`**:
 ```jsonc
 "custom/voicegg": {
     "format": "{}",
-    "exec": "$HOME/.local/bin/waybar-voicegg.sh",
+    "exec": "voicegg status --waybar",
     "return-type": "json",
     "interval": 2,
     "on-click": "voicegg-launcher",
-    "on-click-middle": "voicegg ctl mute master toggle",
+    "on-click-middle": "voicegg ctl cycle-preset game",
     "on-click-right": "voicegg ctl mute mic toggle",
     "tooltip": true
 }
 ```
 
-3. **Style in `~/.config/waybar/style.css`**:
+2. **Style states in `~/.config/waybar/style.css`** (`active`, `muted`, `mic-muted`, `critical`, `offline`):
 ```css
 #custom-voicegg {
     padding: 0 10px;
@@ -176,6 +170,17 @@ chmod +x ~/.local/bin/waybar-voicegg.sh
     border-radius: 6px;
     color: #10B981;
     font-weight: 700;
+}
+#custom-voicegg.muted {
+    color: #F59E0B;
+    border-color: #78350F;
+}
+#custom-voicegg.mic-muted {
+    border-bottom: 2px solid #EF4444;
+}
+#custom-voicegg.critical {
+    color: #EF4444;
+    border-color: #991B1B;
 }
 #custom-voicegg.offline {
     color: #64748B;
@@ -187,7 +192,7 @@ chmod +x ~/.local/bin/waybar-voicegg.sh
 
 ## Hyprland & Sway Hotkeys
 
-Bind VoiceGG commands directly to your keyboard or macro keys in `~/.config/hypr/hyprland.conf`:
+Bind VoiceGG commands directly to your keyboard or macro keys in `~/.config/hypr/hyprland.conf` (and trigger a Waybar refresh if using a custom signal):
 
 ```ini
 # Toggle Microphone Mute
@@ -196,6 +201,9 @@ bind = SUPER, F9, exec, voicegg ctl mute mic toggle
 # Adjust ChatMix balance (More Game / More Chat Comms)
 bind = SUPER, F10, exec, voicegg ctl chatmix -10
 bind = SUPER, F11, exec, voicegg ctl chatmix +10
+
+# Cycle active Game EQ preset
+bind = SUPER, F8, exec, voicegg ctl cycle-preset game
 
 # Master Volume Controls
 bind = SUPER, F12, exec, voicegg ctl volume master +5
