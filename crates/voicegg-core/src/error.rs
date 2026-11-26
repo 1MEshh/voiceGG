@@ -20,6 +20,10 @@ pub enum CoreError {
     /// Preset parse or validation failure.
     #[error("Invalid preset: {0}")]
     InvalidPreset(String),
+
+    /// Input validation failure (e.g. disallowed node/device name).
+    #[error("Validation error: {0}")]
+    Validation(String),
 }
 
 /// Standard Result type for core operations.

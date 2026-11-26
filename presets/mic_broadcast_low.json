@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "id": "mic_broadcast_low",
+  "name": "Broadcast Low Pitch",
+  "description": "Rich studio broadcast sound tailored for deeper voices with 80 Hz HPF, 120 Hz body, 300 Hz mud cut, and 75% AI suppression",
+  "category": "mic",
+  "tags": [
+    "mic",
+    "broadcast",
+    "studio",
+    "streaming",
+    "low_pitch"
+  ],
+  "eq": {
+    "enabled": true,
+    "bands": [
+      {
+        "freq_hz": 80.0,
+        "gain_db": 0.0,
+        "q": 0.707,
+        "filter_type": "high_pass",
+        "enabled": true
+      },
+      {
+        "freq_hz": 120.0,
+        "gain_db": 3.0,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 200.0,
+        "gain_db": 0.0,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 300.0,
+        "gain_db": -2.5,
+        "q": 1.3,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 600.0,
+        "gain_db": 0.0,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 1200.0,
+        "gain_db": 0.5,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 2200.0,
+        "gain_db": 1.0,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 3500.0,
+        "gain_db": 2.5,
+        "q": 1.1,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 6500.0,
+        "gain_db": 0.5,
+        "q": 1.2,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 10000.0,
+        "gain_db": 1.5,
+        "q": 0.707,
+        "filter_type": "high_shelf",
+        "enabled": true
+      }
+    ],
+    "bass_db": 0.0,
+    "voice_db": 0.0,
+    "treble_db": 0.0,
+    "input_gain_db": 0.0
+  },
+  "noise_canceller": {
+    "enabled": true,
+    "amount": 75.0,
+    "vad_threshold": 0.5,
+    "background_suppression": true,
+    "impact_suppression": true,
+    "ambient_reduction": true
+  },
+  "compressor": {
+    "enabled": true,
+    "threshold_db": -20.0,
+    "ratio": 3.0,
+    "attack_ms": 8.0,
+    "release_ms": 140.0,
+    "makeup_gain_db": 1.5,
+    "knee_db": 3.5
+  },
+  "noise_gate": {
+    "enabled": true,
+    "threshold_db": -44.0,
+    "attack_ms": 3.0,
+    "hold_ms": 170.0,
+    "release_ms": 200.0,
+    "hysteresis_db": 6.0
+  },
+  "limiter": {
+    "enabled": true,
+    "ceiling_db": -0.5,
+    "release_ms": 40.0
+  },
+  "spatial": null,
+  "smart_volume": null
+}

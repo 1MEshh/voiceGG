@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "id": "mic_balanced",
+  "name": "Balanced",
+  "description": "Clean everyday vocal balance with 80 Hz rumble cut, gentle 3 kHz clarity, and 50% AI noise suppression",
+  "category": "mic",
+  "tags": [
+    "mic",
+    "balanced",
+    "natural",
+    "everyday"
+  ],
+  "eq": {
+    "enabled": true,
+    "bands": [
+      {
+        "freq_hz": 80.0,
+        "gain_db": 0.0,
+        "q": 0.707,
+        "filter_type": "high_pass",
+        "enabled": true
+      },
+      {
+        "freq_hz": 140.0,
+        "gain_db": 0.5,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 260.0,
+        "gain_db": -0.5,
+        "q": 1.1,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 500.0,
+        "gain_db": 0.0,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 1000.0,
+        "gain_db": 0.0,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 2000.0,
+        "gain_db": 0.5,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 3000.0,
+        "gain_db": 1.5,
+        "q": 1.1,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 5500.0,
+        "gain_db": 0.0,
+        "q": 1.1,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 9000.0,
+        "gain_db": 0.5,
+        "q": 1.0,
+        "filter_type": "peak",
+        "enabled": true
+      },
+      {
+        "freq_hz": 14000.0,
+        "gain_db": 0.5,
+        "q": 0.707,
+        "filter_type": "high_shelf",
+        "enabled": true
+      }
+    ],
+    "bass_db": 0.0,
+    "voice_db": 0.0,
+    "treble_db": 0.0,
+    "input_gain_db": 0.0
+  },
+  "noise_canceller": {
+    "enabled": true,
+    "amount": 50.0,
+    "vad_threshold": 0.5,
+    "background_suppression": true,
+    "impact_suppression": true,
+    "ambient_reduction": true
+  },
+  "compressor": {
+    "enabled": true,
+    "threshold_db": -22.0,
+    "ratio": 2.2,
+    "attack_ms": 12.0,
+    "release_ms": 150.0,
+    "makeup_gain_db": 1.0,
+    "knee_db": 4.0
+  },
+  "noise_gate": {
+    "enabled": true,
+    "threshold_db": -46.0,
+    "attack_ms": 4.0,
+    "hold_ms": 180.0,
+    "release_ms": 220.0,
+    "hysteresis_db": 6.0
+  },
+  "limiter": {
+    "enabled": true,
+    "ceiling_db": -0.5,
+    "release_ms": 40.0
+  },
+  "spatial": null,
+  "smart_volume": null
+}

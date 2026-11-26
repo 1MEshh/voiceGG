@@ -14,9 +14,9 @@ pub mod waybar;
 pub use channel::ChannelId;
 pub use config::{calculate_chatmix_volume, AppRouteRule, VoiceggConfig};
 pub use dsp_types::{
-    BiquadCoefficients, CompressorConfig, EqBand, EqConfig, FilterType, LimiterConfig,
-    NoiseCancellerConfig, NoiseGateConfig, PluginCapabilities, SmartVolumeConfig,
-    SpatialConfig,
+    validate_pw_node_name, BiquadCoefficients, CompressorConfig, EqBand, EqConfig, FilterType,
+    LimiterConfig, MicTestState, NoiseCancellerConfig, NoiseGateConfig, PluginCapabilities,
+    SmartVolumeConfig, SpatialConfig,
 };
 pub use error::{CoreError, Result};
 pub use preset::{Preset, PresetCategory};

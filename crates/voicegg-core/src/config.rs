@@ -64,7 +64,7 @@ fn default_stream_mix() -> HashMap<ChannelId, bool> {
 
 fn default_favorite_presets() -> HashMap<ChannelId, Vec<String>> {
     let mut map = HashMap::new();
-    map.insert(ChannelId::Master, vec!["flat".to_string()]);
+    map.insert(ChannelId::Master, vec!["game_flat".to_string()]);
     map.insert(
         ChannelId::Game,
         vec![
@@ -75,18 +75,32 @@ fn default_favorite_presets() -> HashMap<ChannelId, Vec<String>> {
     );
     map.insert(
         ChannelId::Chat,
-        vec!["chat_clarity".to_string(), "chat_broadcast".to_string()],
+        vec![
+            "chat_flat".to_string(),
+            "chat_clear_voice".to_string(),
+            "chat_reduce_boom".to_string(),
+        ],
     );
     map.insert(
         ChannelId::Media,
-        vec!["media_music".to_string(), "media_movie".to_string()],
+        vec![
+            "media_flat".to_string(),
+            "media_music_bass".to_string(),
+            "media_podcast".to_string(),
+        ],
     );
-    map.insert(ChannelId::Aux, vec!["flat".to_string()]);
+    map.insert(ChannelId::Aux, vec!["aux_flat".to_string()]);
     map.insert(
         ChannelId::Mic,
-        vec!["mic_podcast".to_string(), "mic_clarity".to_string()],
+        vec![
+            "mic_flat".to_string(),
+            "mic_broadcast_low".to_string(),
+            "mic_deep_voice".to_string(),
+            "mic_crisp".to_string(),
+            "mic_streamer".to_string(),
+        ],
     );
-    map.insert(ChannelId::StreamMix, vec!["flat".to_string()]);
+    map.insert(ChannelId::StreamMix, vec!["game_flat".to_string()]);
     map
 }
 
@@ -195,13 +209,13 @@ impl Default for VoiceggConfig {
             stream_mix.insert(channel, true);
         }
 
-        active_presets.insert(ChannelId::Master, "flat".to_string());
+        active_presets.insert(ChannelId::Master, "game_flat".to_string());
         active_presets.insert(ChannelId::Game, "game_flat".to_string());
         active_presets.insert(ChannelId::Chat, "chat_flat".to_string());
         active_presets.insert(ChannelId::Media, "media_flat".to_string());
         active_presets.insert(ChannelId::Aux, "aux_flat".to_string());
-        active_presets.insert(ChannelId::Mic, "mic_broadcast".to_string());
-        active_presets.insert(ChannelId::StreamMix, "flat".to_string());
+        active_presets.insert(ChannelId::Mic, "mic_broadcast_low".to_string());
+        active_presets.insert(ChannelId::StreamMix, "game_flat".to_string());
 
         // Sensible default routing rules
         let routing_rules = vec![
@@ -346,36 +360,75 @@ impl VoiceggConfig {
         base.join("voicegg").join("config.toml")
     }
 
-    /// Loads the configuration from disk, creating default config if it doesn't exist.
+    /// Loads the configuration from disk, creating default config only if the file does not exist.
+    ///
+    /// Never overwrites an existing `config.toml` if reading fails due to a transient I/O error.
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
                 if let Ok(config) = toml::from_str::<Self>(&content) {
                     return config;
                 }
-                // Backup corrupt file and recover gracefully
+                // Backup corrupt file before saving a fresh default config
                 let corrupt_path = path.with_extension("toml.corrupt");
-                let _ = std::fs::rename(&path, corrupt_path);
+                if std::fs::rename(path, &corrupt_path).is_ok() {
+                    let default_config = Self::default();
+                    let _ = default_config.save_to_path(path);
+                    return default_config;
+                }
+                // If backup rename failed, return defaults without overwriting the existing file
+                Self::default()
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let default_config = Self::default();
+                let _ = default_config.save_to_path(path);
+                default_config
+            }
+            Err(_) => {
+                // Transient I/O or permission error: do NOT overwrite existing config.toml
+                Self::default()
             }
         }
-        let default_config = Self::default();
-        let _ = default_config.save();
-        default_config
     }
 
-    /// Atomically saves the configuration to disk.
+    /// Atomically saves the configuration to disk with `0600` permissions and `sync_all()`.
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::config_path();
+        self.save_to_path(&Self::config_path())
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        let tmp_path = path.with_extension("toml.tmp");
-        std::fs::write(&tmp_path, serialized)?;
-        std::fs::rename(tmp_path, path)?;
+        let tmp_path = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
 }
@@ -411,8 +464,10 @@ mod tests {
 
     #[test]
     fn test_effective_volume_method() {
-        let mut config = VoiceggConfig::default();
-        config.chatmix = 50;
+        let mut config = VoiceggConfig {
+            chatmix: 50,
+            ..Default::default()
+        };
         config.volumes.insert(ChannelId::Game, 80);
         config.volumes.insert(ChannelId::Chat, 90);
 
@@ -445,12 +500,76 @@ mod tests {
     #[test]
     fn test_default_preset_ids() {
         let config = VoiceggConfig::default();
-        assert_eq!(config.active_presets.get(&ChannelId::Game), Some(&"game_flat".to_string()));
-        assert_eq!(config.active_presets.get(&ChannelId::Chat), Some(&"chat_flat".to_string()));
-        assert_eq!(config.active_presets.get(&ChannelId::Media), Some(&"media_flat".to_string()));
-        assert_eq!(config.active_presets.get(&ChannelId::Aux), Some(&"aux_flat".to_string()));
-        assert_eq!(config.active_presets.get(&ChannelId::Mic), Some(&"mic_broadcast".to_string()));
+        assert_eq!(
+            config.active_presets.get(&ChannelId::Master),
+            Some(&"game_flat".to_string())
+        );
+        assert_eq!(
+            config.active_presets.get(&ChannelId::Game),
+            Some(&"game_flat".to_string())
+        );
+        assert_eq!(
+            config.active_presets.get(&ChannelId::Chat),
+            Some(&"chat_flat".to_string())
+        );
+        assert_eq!(
+            config.active_presets.get(&ChannelId::Media),
+            Some(&"media_flat".to_string())
+        );
+        assert_eq!(
+            config.active_presets.get(&ChannelId::Aux),
+            Some(&"aux_flat".to_string())
+        );
+        assert_eq!(
+            config.active_presets.get(&ChannelId::Mic),
+            Some(&"mic_broadcast_low".to_string())
+        );
         assert!(config.close_to_tray);
+
+        // Every default active preset and favorite preset MUST resolve to a real built-in preset
+        for (ch, id) in &config.active_presets {
+            assert!(
+                Preset::get_preset_by_id(id).is_some(),
+                "Default active preset '{id}' for {ch:?} does not exist"
+            );
+        }
+        for (ch, favs) in &config.favorite_presets {
+            assert!(!favs.is_empty(), "Favorite presets for {ch:?} must not be empty");
+            for id in favs {
+                assert!(
+                    Preset::get_preset_by_id(id).is_some(),
+                    "Default favorite preset '{id}' for {ch:?} does not exist"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_atomic_save_permissions_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "voicegg_config_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cfg = VoiceggConfig {
+            chatmix: -25,
+            ..Default::default()
+        };
+        cfg.save_to_path(&path).expect("atomic save failed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config.toml must have 0600 permissions");
+        }
+
+        let loaded = VoiceggConfig::load_from_path(&path);
+        assert_eq!(loaded.chatmix, -25);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

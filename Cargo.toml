@@ -17,7 +17,7 @@ version = "2.0.0"
 edition = "2021"
 authors = ["VoiceGG Contributors"]
 license = "GPL-3.0-only"
-repository = "https://github.com/voicegg/voicegg"
+repository = "https://github.com/1MEshh/voiceGG"
 rust-version = "1.80"
 
 [workspace.dependencies]
@@ -33,13 +33,14 @@ serde_json = "1.0"
 toml = "0.8"
 
 # Async & Runtime
-tokio = { version = "1.40", features = ["full"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures-util = { version = "0.3", features = ["sink"] }
 
 # PipeWire & Audio
 pipewire = "0.10"
 nnnoiseless = "0.5"
+dfn3_rs = "0.1.2"
 
 # Error Handling & Utilities
 thiserror = "1.0"

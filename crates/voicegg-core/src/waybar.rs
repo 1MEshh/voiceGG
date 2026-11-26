@@ -189,7 +189,7 @@ pub fn format_waybar_status(input: &WaybarStatusInput) -> WaybarModuleOutput {
     };
 
     let mut tooltip_lines = vec![
-        "VoiceGG — Sonar for Linux".to_string(),
+        "VoiceGG — PipeWire Audio Suite".to_string(),
         format!("Master: {master_vol}% [{master_state}]"),
         format!("Mic: {mic_state} | Monitor: {monitor_state}"),
         format!("ChatMix: {chatmix_label} (Game {game_ratio}% / Chat {chat_ratio}%)"),
