@@ -2,116 +2,54 @@
 //! plugin capability detection, and runtime parameter modulation.
 
 use crate::error::{PwError, Result};
+use crate::graph::{secure_runtime_dir, write_file_atomic};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use voicegg_core::{ChannelId, PluginCapabilities, Preset};
+use voicegg_core::{validate_pw_node_name, ChannelId, PluginCapabilities, Preset};
 
-/// Standard search directories for audio plugins (LADSPA and LV2).
-const PLUGIN_SEARCH_DIRS: &[&str] = &[
-    "/usr/lib/ladspa",
-    "/usr/lib64/ladspa",
-    "/usr/local/lib/ladspa",
-    "/usr/lib/lv2",
-    "/usr/local/lib/lv2",
-];
-
-/// Scans standard system and user directories to discover available audio DSP plugins.
+/// Sanitizes an `f32` value for safe interpolation into PipeWire `.conf` / JSON parameters,
+/// replacing non-finite (`NaN`/`inf`) values with `default` and clamping to `[min, max]`.
 #[must_use]
-pub fn detect_capabilities() -> PluginCapabilities {
-    let mut rnnoise = false;
-    let mut gate = false;
-    let mut compressor = false;
-
-    // Scan standard system paths
-    for &dir_str in PLUGIN_SEARCH_DIRS {
-        let path = Path::new(dir_str);
-        if path.is_dir() {
-            scan_plugin_directory(path, &mut rnnoise, &mut gate, &mut compressor, 0);
-        }
-    }
-
-    // Scan user directories ~/.ladspa and ~/.lv2
-    if let Some(home) = dirs::home_dir() {
-        let user_ladspa = home.join(".ladspa");
-        if user_ladspa.is_dir() {
-            scan_plugin_directory(&user_ladspa, &mut rnnoise, &mut gate, &mut compressor, 0);
-        }
-        let user_lv2 = home.join(".lv2");
-        if user_lv2.is_dir() {
-            scan_plugin_directory(&user_lv2, &mut rnnoise, &mut gate, &mut compressor, 0);
-        }
-    }
-
-    // Scan environment variable overrides if present
-    if let Ok(ladspa_path) = std::env::var("LADSPA_PATH") {
-        for p in ladspa_path.split(':') {
-            let path = Path::new(p);
-            if path.is_dir() {
-                scan_plugin_directory(path, &mut rnnoise, &mut gate, &mut compressor, 0);
-            }
-        }
-    }
-    if let Ok(lv2_path) = std::env::var("LV2_PATH") {
-        for p in lv2_path.split(':') {
-            let path = Path::new(p);
-            if path.is_dir() {
-                scan_plugin_directory(path, &mut rnnoise, &mut gate, &mut compressor, 0);
-            }
-        }
-    }
-
-    PluginCapabilities {
-        rnnoise,
-        gate,
-        compressor,
-        biquad_eq: true, // Builtin in PipeWire filter-chain
+fn sanitize_f32(val: f32, default: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default.clamp(min, max)
     }
 }
 
-fn scan_plugin_directory(
-    dir: &Path,
-    rnnoise: &mut bool,
-    gate: &mut bool,
-    compressor: &mut bool,
-    depth: usize,
-) {
-    if depth > 4 {
-        return;
+/// Validates a filter-chain runner identifier against `[a-zA-Z0-9_-]+` (preventing path traversal).
+fn validate_runner_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(PwError::Generic(format!(
+            "Invalid filter-chain runner name length: {}",
+            name.len()
+        )));
     }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(PwError::Generic(format!(
+            "Filter-chain runner name '{name}' contains forbidden characters (allowed: [a-zA-Z0-9_-]+)"
+        )));
+    }
+    Ok(())
+}
 
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let name_str = file_name.to_string_lossy().to_ascii_lowercase();
-
-        if name_str.contains("librnnoise_ladspa")
-            || name_str.contains("noise_suppressor_mono")
-            || name_str.contains("rnnoise")
-        {
-            *rnnoise = true;
-        }
-
-        if name_str.contains("lsp-plugins") || name_str.contains("lsp_plugins") {
-            *gate = true;
-            *compressor = true;
-        } else {
-            if name_str.contains("gate") || name_str.contains("noisegate") {
-                *gate = true;
-            }
-            if name_str.contains("compressor") || name_str.contains("sc4") {
-                *compressor = true;
-            }
-        }
-
-        if path.is_dir() {
-            scan_plugin_directory(&path, rnnoise, gate, compressor, depth + 1);
-        }
+/// Reports host DSP plugin capabilities.
+///
+/// VoiceGG 2.0's built-in Rust DSP engine (DeepFilterNet3 AI Noise Suppression +
+/// RMS Noise Gate + Broadcast Compressor + 10-Band RBJ Parametric EQ) is natively
+/// compiled in and unconditionally available on every Linux host.
+#[must_use]
+pub fn detect_capabilities() -> PluginCapabilities {
+    PluginCapabilities {
+        rnnoise: true,
+        gate: true,
+        compressor: true,
+        biquad_eq: true,
     }
 }
 
@@ -139,12 +77,11 @@ pub fn generate_mic_chain_conf(preset: &Preset, capabilities: &PluginCapabilitie
     node_names.push("hp_80".to_string());
 
     // 2. RNNoise (if capabilities.rnnoise && noise_canceller enabled)
-    let nc_enabled = preset.noise_canceller.clone().unwrap_or_default().enabled;
+    let nc_enabled = preset.noise_canceller.as_ref().is_some_and(|nc| nc.enabled);
     if capabilities.rnnoise && nc_enabled {
-        let vad_val = preset
-            .noise_canceller
-            .as_ref()
-            .map_or(50.0, |nc| (nc.vad_threshold * 100.0).clamp(0.0, 100.0));
+        let vad_val = preset.noise_canceller.as_ref().map_or(50.0, |nc| {
+            sanitize_f32(nc.vad_threshold * 100.0, 50.0, 0.0, 100.0)
+        });
         nodes.push(format!(
             r#"                    {{
                         type    = ladspa
@@ -163,13 +100,13 @@ pub fn generate_mic_chain_conf(preset: &Preset, capabilities: &PluginCapabilitie
     if capabilities.gate && gate_enabled {
         let (open_thresh, close_thresh, attack, hold, release) =
             if let Some(ref g) = preset.noise_gate {
-                (
-                    g.threshold_db,
-                    g.threshold_db - g.hysteresis_db.max(0.0),
-                    (g.attack_ms / 1000.0).max(0.001),
-                    (g.hold_ms / 1000.0).max(0.001),
-                    (g.release_ms / 1000.0).max(0.001),
-                )
+                let open = sanitize_f32(g.threshold_db, -45.0, -80.0, 0.0);
+                let hyst = sanitize_f32(g.hysteresis_db, 6.0, 0.0, 24.0);
+                let close = (open - hyst).clamp(-104.0, 0.0);
+                let att = sanitize_f32(g.attack_ms / 1000.0, 0.002, 0.001, 1.0);
+                let hld = sanitize_f32(g.hold_ms / 1000.0, 0.050, 0.001, 5.0);
+                let rel = sanitize_f32(g.release_ms / 1000.0, 0.080, 0.001, 5.0);
+                (open, close, att, hld, rel)
             } else {
                 (-45.0, -51.0, 0.002, 0.050, 0.080)
             };
@@ -204,11 +141,15 @@ pub fn generate_mic_chain_conf(preset: &Preset, capabilities: &PluginCapabilitie
 
         let (freq, q, gain) = if let Some(band) = preset.eq.bands.get(i) {
             let g = if preset.eq.enabled && band.enabled {
-                band.gain_db
+                sanitize_f32(band.gain_db, 0.0, -30.0, 30.0)
             } else {
                 0.0
             };
-            (band.freq_hz, band.q, g)
+            (
+                sanitize_f32(band.freq_hz, default_freq, 10.0, 24000.0),
+                sanitize_f32(band.q, 1.0, 0.05, 20.0),
+                g,
+            )
         } else {
             (default_freq, 1.0, 0.0)
         };
@@ -243,7 +184,8 @@ pub fn generate_mic_chain_conf(preset: &Preset, capabilities: &PluginCapabilitie
     // 6. Limiter / output clamp
     let ceiling = preset.limiter.as_ref().map_or(1.0, |l| {
         if l.enabled {
-            10.0_f32.powf(l.ceiling_db / 20.0).clamp(0.01, 1.0)
+            let ceiling_db = sanitize_f32(l.ceiling_db, -0.5, -24.0, 0.0);
+            sanitize_f32(10.0_f32.powf(ceiling_db / 20.0), 1.0, 0.01, 1.0)
         } else {
             1.0
         }
@@ -333,11 +275,15 @@ pub fn generate_channel_chain_conf(
 
         let (freq, q, gain) = if let Some(band) = preset.eq.bands.get(i) {
             let g = if preset.eq.enabled && band.enabled {
-                band.gain_db
+                sanitize_f32(band.gain_db, 0.0, -30.0, 30.0)
             } else {
                 0.0
             };
-            (band.freq_hz, band.q, g)
+            (
+                sanitize_f32(band.freq_hz, default_freq, 10.0, 24000.0),
+                sanitize_f32(band.q, 1.0, 0.05, 20.0),
+                g,
+            )
         } else {
             (default_freq, 1.0, 0.0)
         };
@@ -357,7 +303,8 @@ pub fn generate_channel_chain_conf(
     // Limiter
     let ceiling = preset.limiter.as_ref().map_or(1.0, |l| {
         if l.enabled {
-            10.0_f32.powf(l.ceiling_db / 20.0).clamp(0.01, 1.0)
+            let ceiling_db = sanitize_f32(l.ceiling_db, -0.5, -24.0, 0.0);
+            sanitize_f32(10.0_f32.powf(ceiling_db / 20.0), 1.0, 0.01, 1.0)
         } else {
             1.0
         }
@@ -422,6 +369,8 @@ pub fn generate_channel_chain_conf(
 
 /// Finds the PipeWire node ID for a given node name using `pw-dump` or `pw-cli`.
 pub fn find_node_id_by_name(target_name: &str) -> Result<u32> {
+    validate_pw_node_name(target_name).map_err(|e| PwError::Generic(e.to_string()))?;
+
     if let Ok(output) = Command::new("pw-dump").arg("Node").output() {
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
@@ -489,6 +438,15 @@ pub fn hot_update_eq_band(
             "Band index {band_idx} out of range (0..10)"
         )));
     }
+    if !freq.is_finite() || !q.is_finite() || !gain.is_finite() {
+        return Err(PwError::Generic(
+            "Non-finite EQ band parameters rejected".to_string(),
+        ));
+    }
+
+    let safe_freq = sanitize_f32(freq, DEFAULT_EQ_FREQS[band_idx], 10.0, 24000.0);
+    let safe_q = sanitize_f32(q, 1.0, 0.05, 20.0);
+    let safe_gain = sanitize_f32(gain, 0.0, -30.0, 30.0);
 
     let node_name = if channel == ChannelId::Mic {
         "voicegg_mic_filter_in"
@@ -499,7 +457,7 @@ pub fn hot_update_eq_band(
     let node_id = find_node_id_by_name(node_name)?;
 
     let param_json = format!(
-        r#"{{"params":["eq_band_{band_idx}:Freq",{freq:.1},"eq_band_{band_idx}:Q",{q:.3},"eq_band_{band_idx}:Gain",{gain:.2}]}}"#
+        r#"{{"params":["eq_band_{band_idx}:Freq",{safe_freq:.1},"eq_band_{band_idx}:Q",{safe_q:.3},"eq_band_{band_idx}:Gain",{safe_gain:.2}]}}"#
     );
 
     let output = Command::new("pw-cli")
@@ -526,21 +484,19 @@ pub struct FilterChainRunner {
 }
 
 impl FilterChainRunner {
-    /// Computes the directory used to store filter-chain configurations.
-    pub fn config_dir() -> PathBuf {
-        let base = dirs::runtime_dir()
-            .unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp")));
-        base.join("voicegg")
+    /// Computes and verifies the per-UID `0700` runtime directory used to store filter-chain configurations.
+    pub fn config_dir() -> Result<PathBuf> {
+        secure_runtime_dir()
+            .map_err(|e| PwError::Generic(format!("Failed to verify secure runtime dir: {e}")))
     }
 
-    /// Creates configuration file on disk and launches the filter-chain process.
+    /// Creates configuration file atomically on disk and launches the filter-chain process.
     pub fn start(name: &str, conf_content: &str) -> Result<Self> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir)
-            .map_err(|e| PwError::Generic(format!("Failed to create voicegg runtime dir: {e}")))?;
+        validate_runner_name(name)?;
 
+        let dir = Self::config_dir()?;
         let conf_path = dir.join(format!("{name}.conf"));
-        fs::write(&conf_path, conf_content).map_err(|e| {
+        write_file_atomic(&conf_path, conf_content).map_err(|e| {
             PwError::Generic(format!(
                 "Failed to write filter-chain config to {}: {e}",
                 conf_path.display()
@@ -554,7 +510,8 @@ impl FilterChainRunner {
         );
 
         let child = Command::new("pipewire")
-            .args(["-c", conf_path.to_str().unwrap_or_default()])
+            .arg("-c")
+            .arg(&conf_path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -569,11 +526,11 @@ impl FilterChainRunner {
         })
     }
 
-    /// Replaces the configuration and re-executes the filter-chain process.
+    /// Replaces the configuration atomically and re-executes the filter-chain process.
     pub fn reload(&mut self, conf_content: &str) -> Result<()> {
         self.stop();
 
-        fs::write(&self.conf_path, conf_content).map_err(|e| {
+        write_file_atomic(&self.conf_path, conf_content).map_err(|e| {
             PwError::Generic(format!(
                 "Failed to update filter-chain config {}: {e}",
                 self.conf_path.display()
@@ -587,7 +544,8 @@ impl FilterChainRunner {
         );
 
         let child = Command::new("pipewire")
-            .args(["-c", self.conf_path.to_str().unwrap_or_default()])
+            .arg("-c")
+            .arg(&self.conf_path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -621,12 +579,67 @@ impl Drop for FilterChainRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voicegg_core::{EqBand, EqConfig, FilterType};
+    use voicegg_core::{EqBand, EqConfig, FilterType, LimiterConfig, NoiseGateConfig};
 
     #[test]
-    fn test_detect_capabilities_runs_without_panics() {
+    fn test_detect_capabilities_reports_builtin_rust_dsp() {
         let caps = detect_capabilities();
+        assert!(caps.rnnoise);
+        assert!(caps.gate);
+        assert!(caps.compressor);
         assert!(caps.biquad_eq);
+    }
+
+    #[test]
+    fn test_validate_runner_name_blocks_traversal_and_special_chars() {
+        assert!(validate_runner_name("mic_chain-1").is_ok());
+        assert!(validate_runner_name("").is_err());
+        assert!(validate_runner_name("../etc/passwd").is_err());
+        assert!(validate_runner_name("chain/sub").is_err());
+        assert!(validate_runner_name("bad name").is_err());
+        assert!(validate_runner_name("bad;name").is_err());
+        assert!(FilterChainRunner::start("../escape", "").is_err());
+    }
+
+    #[test]
+    fn test_generate_channel_chain_conf_sanitizes_non_finite_floats() {
+        let preset = Preset {
+            schema: 1,
+            id: "nan_test".into(),
+            name: "NaN Test".into(),
+            description: "".into(),
+            category: voicegg_core::PresetCategory::Game,
+            tags: vec![],
+            eq: EqConfig {
+                enabled: true,
+                bands: vec![EqBand {
+                    freq_hz: f32::NAN,
+                    gain_db: f32::INFINITY,
+                    q: f32::NEG_INFINITY,
+                    filter_type: FilterType::LowShelf,
+                    enabled: true,
+                }],
+                bass_db: 0.0,
+                voice_db: 0.0,
+                treble_db: 0.0,
+                input_gain_db: 0.0,
+            },
+            noise_canceller: None,
+            compressor: None,
+            noise_gate: None,
+            limiter: Some(LimiterConfig {
+                enabled: true,
+                ceiling_db: f32::NAN,
+                release_ms: 50.0,
+            }),
+            spatial: None,
+            smart_volume: None,
+        };
+
+        let caps = detect_capabilities();
+        let conf = generate_channel_chain_conf(ChannelId::Game, &preset, &caps);
+        assert!(!conf.contains("NaN"));
+        assert!(!conf.contains("inf"));
     }
 
     #[test]
@@ -693,17 +706,23 @@ mod tests {
                 enabled: true,
                 amount: 80.0,
                 vad_threshold: 0.6,
+                ..Default::default()
             }),
             compressor: None,
-            noise_gate: None,
+            noise_gate: Some(NoiseGateConfig {
+                enabled: true,
+                threshold_db: f32::NAN,
+                attack_ms: f32::INFINITY,
+                hold_ms: 50.0,
+                release_ms: 80.0,
+                hysteresis_db: 6.0,
+            }),
             limiter: None,
             spatial: None,
             smart_volume: None,
         };
 
-        let mut caps = PluginCapabilities::default();
-        caps.rnnoise = true;
-
+        let caps = detect_capabilities();
         let conf = generate_mic_chain_conf(&preset, &caps);
         assert!(conf.contains("voicegg_mic_filter_in"));
         assert!(conf.contains("voicegg_source_mic"));
@@ -712,5 +731,7 @@ mod tests {
         assert!(conf.contains("noise_suppressor_mono"));
         assert!(conf.contains("eq_band_0"));
         assert!(conf.contains("limiter"));
+        assert!(!conf.contains("NaN"));
+        assert!(!conf.contains("inf"));
     }
 }

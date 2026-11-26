@@ -38,6 +38,7 @@ async fn test_client_server_lifecycle() {
                         voicegg_ipc::ChannelMeter {
                             peak_dbfs: -18.5,
                             rms_dbfs: -24.0,
+                            ..Default::default()
                         },
                     );
                     IpcResponse::Meters(map)

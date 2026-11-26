@@ -18,9 +18,9 @@ pub enum DeviceType {
 pub struct AudioDevice {
     /// PulseAudio / PipeWire device ID.
     pub id: u32,
-    /// Unique node/device name (e.g. "alsa_output.usb-CX31993...").
+    /// Unique node/device name (e.g. "alsa_output.usb-Generic_DAC-00.analog-stereo").
     pub name: String,
-    /// Human-readable friendly description (e.g. "CX31993 384Khz HiFi Audio").
+    /// Human-readable friendly description (e.g. "USB Audio DAC").
     pub description: String,
     /// Device type.
     pub device_type: DeviceType,

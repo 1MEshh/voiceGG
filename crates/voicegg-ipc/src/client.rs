@@ -8,6 +8,11 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
+/// Maximum outbound request line length matching server inbound limit (64 KiB).
+const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
+/// Maximum inbound response line length matching server outbound limit (512 KiB).
+const MAX_RESPONSE_LINE_BYTES: usize = 512 * 1024;
+
 /// Client for connecting to the VoiceGG daemon over Unix domain sockets.
 pub struct IpcClient {
     writer: FramedWrite<tokio::net::unix::OwnedWriteHalf, LinesCodec>,
@@ -29,8 +34,14 @@ impl IpcClient {
         }
 
         let (read_half, write_half) = stream.into_split();
-        let writer = FramedWrite::new(write_half, LinesCodec::new_with_max_length(65_536));
-        let reader = FramedRead::new(read_half, LinesCodec::new_with_max_length(65_536));
+        let writer = FramedWrite::new(
+            write_half,
+            LinesCodec::new_with_max_length(MAX_REQUEST_LINE_BYTES),
+        );
+        let reader = FramedRead::new(
+            read_half,
+            LinesCodec::new_with_max_length(MAX_RESPONSE_LINE_BYTES),
+        );
         Ok(Self {
             writer,
             reader,
@@ -89,7 +100,8 @@ impl IpcClient {
 
     /// Sends a request to the daemon and awaits its response using the configured timeout threshold.
     pub async fn request(&mut self, req: IpcRequest) -> Result<IpcResponse> {
-        self.request_with_timeout(req, self.request_config.duration()).await
+        self.request_with_timeout(req, self.request_config.duration())
+            .await
     }
 
     /// Sends a keepalive ping request to verify daemon responsiveness.

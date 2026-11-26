@@ -1,9 +1,12 @@
+#![forbid(unsafe_code)]
+
 //! VoiceGG Command Line Interface (`voicegg`).
 
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use voicegg_core::{
-    format_waybar_status, ChannelId, WaybarChannelLevel, WaybarModuleOutput, WaybarStatusInput,
+    format_waybar_status, validate_pw_node_name, ChannelId, MicTestState, WaybarChannelLevel,
+    WaybarModuleOutput, WaybarStatusInput,
 };
 use voicegg_ipc::{IpcClient, IpcRequest, IpcResponse, SystemStatus};
 
@@ -122,6 +125,11 @@ enum CtlAction {
         /// Preset identifier (e.g. game_flat, mic_broadcast).
         preset_id: String,
     },
+    /// Set PipeWire buffer quantum (0 = auto, 64, 128, 256, 512, 1024).
+    Quantum {
+        /// Buffer quantum in samples (0, 64, 128, 256, 512, or 1024).
+        samples: u32,
+    },
 }
 
 #[tokio::main]
@@ -142,7 +150,12 @@ async fn main() -> Result<()> {
         }
     };
 
-    if let Commands::JanitorWatch { phys_sink, phys_source, pos_args } = command {
+    if let Commands::JanitorWatch {
+        phys_sink,
+        phys_source,
+        pos_args,
+    } = command
+    {
         let sink = phys_sink.or_else(|| pos_args.first().cloned());
         let source = phys_source.or_else(|| pos_args.get(1).cloned());
         return run_janitor_watch(sink, source);
@@ -152,7 +165,7 @@ async fn main() -> Result<()> {
         if let Ok(mut client) = IpcClient::connect_default().await {
             let _ = client.request(IpcRequest::PanicReset).await;
         } else {
-            voicegg_pw::GraphManager::cleanup_stale_modules();
+            voicegg_pw::GraphManager::emergency_restore_system_audio();
         }
         println!("Audio graph reset to system defaults successfully.");
         return Ok(());
@@ -180,51 +193,62 @@ async fn main() -> Result<()> {
 
     match command {
         Commands::Panic | Commands::JanitorWatch { .. } => unreachable!(),
-        Commands::Status { json, waybar: _ } => match client.request(IpcRequest::GetStatus).await? {
-            IpcResponse::Status(status) => {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&status)?);
-                } else {
-                    println!("=== VoiceGG Status ===");
-                    println!("ChatMix Balance: {}", status.config.chatmix);
-                    println!(
-                        "Mic Monitoring: {}",
-                        if status.mic_monitor_enabled {
-                            format!("ON ({}%)", status.mic_monitor_volume)
-                        } else {
-                            "OFF".to_string()
-                        }
-                    );
-                    println!("Channels:");
-                    for (ch, vol) in &status.config.volumes {
-                        let muted = status.config.muted.get(ch).copied().unwrap_or(false);
+        Commands::Status { json, waybar: _ } => {
+            match client.request(IpcRequest::GetStatus).await? {
+                IpcResponse::Status(status) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&status)?);
+                    } else {
+                        println!("=== VoiceGG Status ===");
+                        println!("ChatMix Balance: {}", status.config.chatmix);
                         println!(
-                            "  - {:<8}: {:>3}% [{}]",
-                            ch.display_name(),
-                            vol,
-                            if muted { "MUTED" } else { "ACTIVE" }
+                            "Mic Monitoring: {}",
+                            if status.mic_monitor_enabled {
+                                format!("ON ({}%)", status.mic_monitor_volume)
+                            } else {
+                                "OFF".to_string()
+                            }
                         );
-                    }
-                    if !status.streams.is_empty() {
-                        println!("Active Streams:");
-                        for stream in &status.streams {
-                            let ch = stream
-                                .current_channel
-                                .map(|c| c.display_name())
-                                .unwrap_or("Unassigned");
+                        match status.mic_test_state {
+                            MicTestState::Idle => {}
+                            MicTestState::Recording => {
+                                println!("Mic Test: RECORDING (10s max)");
+                            }
+                            MicTestState::PlayingLoop => {
+                                println!("Mic Test: PLAYING LOOP (live DSP audition)");
+                            }
+                        }
+                        println!("Channels:");
+                        for (ch, vol) in &status.config.volumes {
+                            let muted = status.config.muted.get(ch).copied().unwrap_or(false);
                             println!(
-                                "  - [{}] {} ({}) -> {}",
-                                stream.id, stream.app_name, stream.binary_name, ch
+                                "  - {:<8}: {:>3}% [{}]",
+                                ch.display_name(),
+                                vol,
+                                if muted { "MUTED" } else { "ACTIVE" }
                             );
                         }
-                    }
-                    if let Some(game) = status.active_game {
-                        println!("Active Game: {}", game);
+                        if !status.streams.is_empty() {
+                            println!("Active Streams:");
+                            for stream in &status.streams {
+                                let ch = stream
+                                    .current_channel
+                                    .map(|c| c.display_name())
+                                    .unwrap_or("Unassigned");
+                                println!(
+                                    "  - [{}] {} ({}) -> {}",
+                                    stream.id, stream.app_name, stream.binary_name, ch
+                                );
+                            }
+                        }
+                        if let Some(game) = status.active_game {
+                            println!("Active Game: {}", game);
+                        }
                     }
                 }
+                other => println!("Unexpected response: {:?}", other),
             }
-            other => println!("Unexpected response: {:?}", other),
-        },
+        }
         Commands::Ctl(ctl) => match ctl.action {
             CtlAction::Volume { channel, volume } => {
                 match client
@@ -321,11 +345,29 @@ async fn main() -> Result<()> {
                 }
             }
             CtlAction::Preset { channel, preset_id } => {
-                let preset = match voicegg_core::Preset::get_preset_by_id(&preset_id) {
-                    Some(p) => p,
-                    None => bail!("Preset '{}' not found", preset_id),
+                let custom_preset = match client.request(IpcRequest::GetStatus).await {
+                    Ok(IpcResponse::Status(status)) => status
+                        .config
+                        .custom_presets
+                        .get(&preset_id)
+                        .cloned()
+                        .or_else(|| {
+                            status
+                                .config
+                                .custom_presets
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&preset_id))
+                                .map(|(_, v)| v.clone())
+                        }),
+                    _ => None,
                 };
-                match client.request(IpcRequest::SetPreset { channel, preset }).await? {
+                let preset = custom_preset
+                    .or_else(|| voicegg_core::Preset::get_preset_by_id(&preset_id))
+                    .ok_or_else(|| anyhow::anyhow!("Preset '{}' not found", preset_id))?;
+                match client
+                    .request(IpcRequest::SetPreset { channel, preset })
+                    .await?
+                {
                     IpcResponse::Success => {
                         println!("Preset for {} set to '{}'", channel, preset_id);
                     }
@@ -346,7 +388,12 @@ async fn main() -> Result<()> {
                 let muted = match state.to_lowercase().as_str() {
                     "on" | "true" | "1" => true,
                     "off" | "false" | "0" => false,
-                    _ => true,
+                    "toggle" => match client.request(IpcRequest::GetStatus).await? {
+                        IpcResponse::Status(s) => !s.config.get_app_mute(&binary),
+                        IpcResponse::Error(e) => bail!("Failed to query status: {e}"),
+                        _ => bail!("Unexpected response while querying app mute state"),
+                    },
+                    _ => bail!("Invalid state '{}': use 'toggle', 'on', or 'off'", state),
                 };
                 match client
                     .request(IpcRequest::SetAppMute {
@@ -375,7 +422,27 @@ async fn main() -> Result<()> {
                     .await?
                 {
                     IpcResponse::Success => {
-                        println!("Reset preset '{}' on {} to factory default", preset_id, channel);
+                        println!(
+                            "Reset preset '{}' on {} to factory default",
+                            preset_id, channel
+                        );
+                    }
+                    IpcResponse::Error(e) => eprintln!("Error: {e}"),
+                    _ => (),
+                }
+            }
+            CtlAction::Quantum { samples } => {
+                let validated = validate_quantum(samples)?;
+                match client
+                    .request(IpcRequest::SetQuantum { quantum: validated })
+                    .await?
+                {
+                    IpcResponse::Success => {
+                        if validated == 0 {
+                            println!("PipeWire buffer quantum reset to automatic (0)");
+                        } else {
+                            println!("PipeWire buffer quantum set to {} samples", validated);
+                        }
                     }
                     IpcResponse::Error(e) => eprintln!("Error: {e}"),
                     _ => (),
@@ -384,6 +451,28 @@ async fn main() -> Result<()> {
         },
     }
 
+    Ok(())
+}
+
+fn validate_quantum(samples: u32) -> Result<u32> {
+    match samples {
+        0 | 64 | 128 | 256 | 512 | 1024 => Ok(samples),
+        _ => bail!(
+            "Invalid buffer quantum '{}': allowed values are 0 (auto), 64, 128, 256, 512, 1024",
+            samples
+        ),
+    }
+}
+
+fn validate_janitor_nodes(phys_sink: Option<&str>, phys_source: Option<&str>) -> Result<()> {
+    if let Some(sink) = phys_sink {
+        validate_pw_node_name(sink)
+            .map_err(|e| anyhow::anyhow!("Invalid --phys-sink value: {e}"))?;
+    }
+    if let Some(source) = phys_source {
+        validate_pw_node_name(source)
+            .map_err(|e| anyhow::anyhow!("Invalid --phys-source value: {e}"))?;
+    }
     Ok(())
 }
 
@@ -433,6 +522,9 @@ fn status_to_waybar(status: &SystemStatus) -> WaybarModuleOutput {
 }
 
 fn run_janitor_watch(phys_sink: Option<String>, phys_source: Option<String>) -> Result<()> {
+    // Strictly validate any passed physical node names before entering watchdog loop.
+    validate_janitor_nodes(phys_sink.as_deref(), phys_source.as_deref())?;
+
     use std::io::BufRead;
     let stdin = std::io::stdin();
     let mut handle = stdin.lock();
@@ -444,7 +536,7 @@ fn run_janitor_watch(phys_sink: Option<String>, phys_source: Option<String>) -> 
             Ok(0) => {
                 // Pipe reached EOF without receiving "CLEAN" -> daemon terminated abruptly!
                 eprintln!("[voicegg-janitor] Daemon disconnected abruptly (pipe EOF). Triggering emergency audio restoration!");
-                emergency_cleanup_and_restore(phys_sink.as_deref(), phys_source.as_deref());
+                voicegg_pw::GraphManager::emergency_restore_system_audio();
                 std::process::exit(0);
             }
             Ok(_) => {
@@ -456,79 +548,8 @@ fn run_janitor_watch(phys_sink: Option<String>, phys_source: Option<String>) -> 
             }
             Err(e) => {
                 eprintln!("[voicegg-janitor] Stdin read error: {e}. Restoring audio...");
-                emergency_cleanup_and_restore(phys_sink.as_deref(), phys_source.as_deref());
+                voicegg_pw::GraphManager::emergency_restore_system_audio();
                 std::process::exit(1);
-            }
-        }
-    }
-}
-
-fn emergency_cleanup_and_restore(phys_sink: Option<&str>, phys_source: Option<&str>) {
-    // 1. Immediately switch PipeWire defaults back to physical hardware
-    if let Some(sink) = phys_sink {
-        let _ = std::process::Command::new("pactl")
-            .args(["set-default-sink", sink])
-            .status();
-    }
-    if let Some(source) = phys_source {
-        let _ = std::process::Command::new("pactl")
-            .args(["set-default-source", source])
-            .status();
-    }
-
-    // 2. Unload all voicegg modules and kill orphaned DSP processes
-    voicegg_pw::GraphManager::cleanup_stale_modules();
-
-    // 3. Move active sink-inputs to physical sink
-    if let Some(sink) = phys_sink {
-        if let Ok(output) = std::process::Command::new("pactl").args(["list", "sink-inputs", "short"]).output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if let Some(id_str) = line.split_whitespace().next() {
-                    let _ = std::process::Command::new("pactl")
-                        .args(["move-sink-input", id_str, sink])
-                        .status();
-                }
-            }
-        }
-    }
-
-    // 4. Move active source-outputs to physical source
-    if let Some(source) = phys_source {
-        if let Ok(output) = std::process::Command::new("pactl").args(["list", "source-outputs", "short"]).output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if let Some(id_str) = line.split_whitespace().next() {
-                    let _ = std::process::Command::new("pactl")
-                        .args(["move-source-output", id_str, source])
-                        .status();
-                }
-            }
-        }
-    }
-
-    // 5. Scrub WirePlumber persistence files
-    scrub_wireplumber();
-}
-
-fn scrub_wireplumber() {
-    if let Some(data_home) = dirs::data_local_dir() {
-        let wp_dir = data_home.join("wireplumber");
-        if wp_dir.exists() {
-            let targets = ["stream-properties", "default-nodes", "restore-stream"];
-            for target in &targets {
-                let path = wp_dir.join(target);
-                if path.exists() {
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        if content.contains("voicegg_") || content.contains("VoiceGG") {
-                            let cleaned: Vec<&str> = content
-                                .lines()
-                                .filter(|line| !line.contains("voicegg_") && !line.contains("VoiceGG"))
-                                .collect();
-                            let _ = std::fs::write(&path, cleaned.join("\n"));
-                        }
-                    }
-                }
             }
         }
     }
@@ -573,6 +594,22 @@ mod tests {
     }
 
     #[test]
+    fn test_janitor_node_validation() {
+        assert!(validate_janitor_nodes(
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo"),
+            Some("alsa_input.usb-generic-mic-00.mono-fallback"),
+        )
+        .is_ok());
+        assert!(validate_janitor_nodes(None, None).is_ok());
+
+        // Reject option injection, empty names, whitespace, and shell metacharacters
+        assert!(validate_janitor_nodes(Some("--version"), None).is_err());
+        assert!(validate_janitor_nodes(None, Some("")).is_err());
+        assert!(validate_janitor_nodes(Some("sink;rm -rf /"), None).is_err());
+        assert!(validate_janitor_nodes(None, Some("source $(id)")).is_err());
+    }
+
+    #[test]
     fn test_ctl_actions_parsing() {
         let cli = Cli::try_parse_from(["voicegg", "ctl", "mute-app", "discord", "on"])
             .expect("Parse failed");
@@ -583,6 +620,19 @@ mod tests {
                     assert_eq!(state, "on");
                 }
                 _ => panic!("Expected MuteApp"),
+            },
+            _ => panic!("Expected Ctl"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["voicegg", "ctl", "mute-app", "discord"]).expect("Parse failed");
+        match cli.command {
+            Some(Commands::Ctl(ctl)) => match ctl.action {
+                CtlAction::MuteApp { binary, state } => {
+                    assert_eq!(binary, "discord");
+                    assert_eq!(state, "toggle");
+                }
+                _ => panic!("Expected MuteApp with default toggle"),
             },
             _ => panic!("Expected Ctl"),
         }
@@ -598,6 +648,27 @@ mod tests {
                 _ => panic!("Expected ResetPreset"),
             },
             _ => panic!("Expected Ctl"),
+        }
+
+        let cli = Cli::try_parse_from(["voicegg", "ctl", "quantum", "128"]).expect("Parse failed");
+        match cli.command {
+            Some(Commands::Ctl(ctl)) => match ctl.action {
+                CtlAction::Quantum { samples } => {
+                    assert_eq!(samples, 128);
+                }
+                _ => panic!("Expected Quantum"),
+            },
+            _ => panic!("Expected Ctl"),
+        }
+    }
+
+    #[test]
+    fn test_quantum_validation() {
+        for valid in [0, 64, 128, 256, 512, 1024] {
+            assert_eq!(validate_quantum(valid).unwrap(), valid);
+        }
+        for invalid in [1, 32, 100, 300, 2048, u32::MAX] {
+            assert!(validate_quantum(invalid).is_err());
         }
     }
 
@@ -651,6 +722,7 @@ mod tests {
             capabilities: voicegg_core::PluginCapabilities::default(),
             mic_monitor_enabled: true,
             mic_monitor_volume: 50,
+            mic_test_state: MicTestState::Idle,
         };
 
         let output = status_to_waybar(&status);

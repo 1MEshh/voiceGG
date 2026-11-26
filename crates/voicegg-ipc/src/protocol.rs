@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use voicegg_core::{ChannelId, PluginCapabilities, Preset, VoiceggConfig};
+use voicegg_core::{ChannelId, MicTestState, PluginCapabilities, Preset, VoiceggConfig};
 use voicegg_pw::{ActiveStream, AudioDevice};
 pub use voicegg_pw::ChannelMeter;
 
@@ -23,6 +23,9 @@ pub struct SystemStatus {
     pub mic_monitor_enabled: bool,
     /// Microphone monitor volume in percentage (0 .. 100).
     pub mic_monitor_volume: u8,
+    /// State of the built-in 10-second Mic Test recorder / loop player.
+    #[serde(default)]
+    pub mic_test_state: MicTestState,
 }
 
 /// Commands/Requests sent from Client (CLI / GUI) to Daemon.
@@ -185,6 +188,12 @@ pub enum IpcRequest {
         /// Preset ID to reset.
         preset_id: String,
     },
+    /// Start recording up to 10 seconds of microphone audio for live preset auditioning.
+    StartMicTestRecord,
+    /// Stop mic test recording or loop playback and return to idle.
+    StopMicTest,
+    /// Play back the recorded mic test audio in a continuous loop through live Mic DSP.
+    PlayMicTestLoop,
     /// Keepalive ping request to verify daemon responsiveness.
     Ping,
 }
@@ -347,6 +356,9 @@ mod tests {
             ChannelMeter {
                 peak_dbfs: -12.5,
                 rms_dbfs: -20.1,
+                gate_open: true,
+                compressor_gr_db: 2.4,
+                ai_lsnr_db: 14.2,
             },
         );
         let resp_meters = IpcResponse::Meters(meters_map);

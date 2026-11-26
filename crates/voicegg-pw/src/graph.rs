@@ -4,20 +4,296 @@ use crate::chain::{
     detect_capabilities, generate_channel_chain_conf, generate_mic_chain_conf, FilterChainRunner,
 };
 use crate::device::{ActiveStream, AudioDevice, DeviceType};
-use crate::dsp_engine::DspEngine;
+use crate::dsp_engine::{ChannelMeter, DspEngine};
 use crate::error::{PwError, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use voicegg_core::{ChannelId, PluginCapabilities, Preset};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use voicegg_core::{validate_pw_node_name, ChannelId, PluginCapabilities, Preset};
 
-/// Helper to create a `Command` invoking `pactl` with `LC_ALL=C`
-/// to guarantee standard English output across all locales.
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Securely retrieves the current process effective UID without unsafe code.
+pub(crate) fn current_process_uid() -> std::io::Result<u32> {
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    if let Ok(content) = fs::read_to_string("/proc/self/status") {
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(uid_str) = rest.split_whitespace().next() {
+                    if let Ok(uid) = uid_str.parse::<u32>() {
+                        return Ok(uid);
+                    }
+                }
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "Unable to determine current process UID",
+    ))
+}
+
+/// Resolves and verifies the per-UID runtime directory (`0700`, non-symlink, owned by current UID).
+/// Never falls back to a shared world-writable `/tmp/voicegg` path.
+pub(crate) fn secure_runtime_dir() -> std::io::Result<PathBuf> {
+    let uid = current_process_uid()?;
+    let dir = if let Some(runtime_dir) = dirs::runtime_dir() {
+        runtime_dir.join("voicegg")
+    } else {
+        PathBuf::from(format!("/tmp/voicegg-{uid}"))
+    };
+
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&dir)?;
+    }
+
+    let meta = fs::symlink_metadata(&dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Runtime directory {:?} is not a real directory", dir),
+        ));
+    }
+    if meta.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Runtime directory {:?} owned by UID {}, expected {}",
+                dir,
+                meta.uid(),
+                uid
+            ),
+        ));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+
+    Ok(dir)
+}
+
+/// Atomically writes `content` to `path` via a unique sibling temp file (`0600`), `sync_all()`,
+/// symlink verification, and `fs::rename()`. Skips writing if existing file contents are unchanged.
+pub(crate) fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to overwrite symlink {:?}", path),
+            ));
+        }
+        if meta.is_file() {
+            if let Ok(existing) = fs::read_to_string(path) {
+                if existing == content {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Path {:?} has no parent directory", path),
+        )
+    })?;
+
+    if !parent.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent)?;
+    }
+
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Parent path {:?} is not a real directory", parent),
+        ));
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid filename"))?;
+
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Target {:?} became a symlink before rename", path),
+            ));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// Validates a PipeWire/PulseAudio node name against command/modargs injection.
+fn validate_node_name(name: &str) -> Result<()> {
+    validate_pw_node_name(name).map_err(|e| PwError::Generic(e.to_string()))
+}
+
+/// Validates a human-readable PipeWire description for safe `pa_modargs` quoting.
+fn validate_description(desc: &str) -> Result<()> {
+    if desc.is_empty()
+        || desc.len() > 256
+        || desc.contains('\'')
+        || desc.contains('"')
+        || desc.contains('\\')
+        || desc.chars().any(|c| c.is_control())
+    {
+        return Err(PwError::Generic(format!(
+            "Invalid PipeWire device description: '{desc}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Helper to create a `Command` invoking `pactl --` with `LC_ALL=C`
+/// to guarantee standard English output across all locales and terminate option parsing.
 fn pactl_cmd() -> Command {
     let mut cmd = Command::new("pactl");
     cmd.env("LC_ALL", "C");
+    cmd.arg("--");
     cmd
+}
+
+/// Helper to create a `Command` invoking `pw-metadata` with `LC_ALL=C`.
+fn pw_metadata_cmd() -> Command {
+    let mut cmd = Command::new("pw-metadata");
+    cmd.env("LC_ALL", "C");
+    cmd
+}
+
+/// Represents a live node returned by `pactl list sinks short` or `pactl list sources short`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveNode {
+    id: u32,
+    name: String,
+    state: String,
+}
+
+fn parse_short_nodes(text: &str) -> Vec<LiveNode> {
+    let mut nodes = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 2 {
+            if let Ok(id) = parts[0].trim().parse::<u32>() {
+                let name = parts[1].trim().to_string();
+                let state = parts
+                    .last()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    nodes.push(LiveNode { id, name, state });
+                }
+            }
+        }
+    }
+    nodes
+}
+
+fn is_valid_physical_sink(name: &str) -> bool {
+    !name.is_empty()
+        && validate_pw_node_name(name).is_ok()
+        && !name.starts_with("voicegg_")
+        && !name.contains("voicegg_")
+        && !name.ends_with(".monitor")
+}
+
+fn is_valid_physical_source(name: &str) -> bool {
+    is_valid_physical_sink(name)
+        && !name.starts_with("alsa_output")
+        && !name.starts_with("bluez_output")
+}
+
+fn state_priority(state: &str) -> u8 {
+    match state {
+        "RUNNING" => 0,
+        "IDLE" => 1,
+        "SUSPENDED" => 2,
+        _ => 3,
+    }
+}
+
+/// Selects the highest-priority verified live physical sink.
+/// Candidates are accepted IF AND ONLY IF they are valid physical sinks AND currently live.
+/// Fallback prioritizes `RUNNING` > `IDLE` > `SUSPENDED` hardware (`alsa_output.`/`bluez_output.`)
+/// over any other non-voicegg non-monitor sink.
+fn select_physical_sink(live_sinks: &[LiveNode], candidates: &[&str]) -> Option<String> {
+    for &cand in candidates {
+        if is_valid_physical_sink(cand) && live_sinks.iter().any(|n| n.name == cand) {
+            return Some(cand.to_string());
+        }
+    }
+
+    live_sinks
+        .iter()
+        .filter(|n| is_valid_physical_sink(&n.name))
+        .min_by_key(|n| {
+            let is_hw =
+                n.name.starts_with("alsa_output.") || n.name.starts_with("bluez_output.");
+            let tier: u8 = if is_hw { 0 } else { 4 };
+            tier + state_priority(&n.state)
+        })
+        .map(|n| n.name.clone())
+}
+
+/// Selects the highest-priority verified live physical source (microphone).
+/// Candidates are accepted IF AND ONLY IF they are valid physical sources AND currently live.
+fn select_physical_source(live_sources: &[LiveNode], candidates: &[&str]) -> Option<String> {
+    for &cand in candidates {
+        if is_valid_physical_source(cand) && live_sources.iter().any(|n| n.name == cand) {
+            return Some(cand.to_string());
+        }
+    }
+
+    live_sources
+        .iter()
+        .filter(|n| is_valid_physical_source(&n.name))
+        .min_by_key(|n| {
+            let is_hw = n.name.starts_with("alsa_input.") || n.name.starts_with("bluez_input.");
+            let tier: u8 = if is_hw { 0 } else { 4 };
+            tier + state_priority(&n.state)
+        })
+        .map(|n| n.name.clone())
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -35,12 +311,14 @@ struct GraphState {
     active_hardware_sink: Option<String>,
     #[serde(default)]
     active_hardware_source: Option<String>,
+    #[serde(default)]
+    muted_sink_inputs: Vec<u32>,
 }
 
 /// Directed graph cycle detector to prevent audio feedback loops.
 #[derive(Debug, Default, Clone)]
 pub struct GraphCycleDetector {
-    edges: std::collections::HashMap<String, Vec<String>>,
+    edges: HashMap<String, Vec<String>>,
 }
 
 impl GraphCycleDetector {
@@ -56,8 +334,8 @@ impl GraphCycleDetector {
         if from == to {
             return true;
         }
-        let mut visited = std::collections::HashSet::new();
-        let mut queue = std::collections::VecDeque::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
         queue.push_back(to.to_string());
 
         while let Some(current) = queue.pop_front() {
@@ -82,6 +360,18 @@ impl GraphCycleDetector {
         self.edges.entry(from).or_default().push(to);
     }
 
+    /// Removes one occurrence of a directed edge `from -> to`.
+    pub fn remove_edge(&mut self, from: &str, to: &str) {
+        if let Some(targets) = self.edges.get_mut(from) {
+            if let Some(pos) = targets.iter().position(|t| t == to) {
+                targets.remove(pos);
+            }
+            if targets.is_empty() {
+                self.edges.remove(from);
+            }
+        }
+    }
+
     /// Clears all recorded edges.
     pub fn clear(&mut self) {
         self.edges.clear();
@@ -91,15 +381,20 @@ impl GraphCycleDetector {
 /// Manages virtual devices, hardware discovery, and audio routing inside PipeWire.
 pub struct GraphManager {
     initialized: bool,
+    torn_down: bool,
     state: GraphState,
     cycle_detector: GraphCycleDetector,
+    loopback_edges: HashMap<u32, (String, String)>,
     capabilities: PluginCapabilities,
-    filter_chains: std::collections::HashMap<ChannelId, FilterChainRunner>,
+    filter_chains: HashMap<ChannelId, FilterChainRunner>,
     pub dsp_engine: DspEngine,
     active_hardware_sink: Option<String>,
     active_hardware_source: Option<String>,
+    preferred_startup_sink: Option<String>,
+    preferred_startup_source: Option<String>,
     streamer_mode: bool,
     mic_monitor_volume: u8,
+    last_known_hardware: (Vec<String>, Vec<String>),
 }
 
 impl Default for GraphManager {
@@ -114,31 +409,51 @@ impl GraphManager {
     pub fn new() -> Self {
         Self {
             initialized: false,
+            torn_down: false,
             state: GraphState::default(),
             cycle_detector: GraphCycleDetector::new(),
+            loopback_edges: HashMap::new(),
             capabilities: detect_capabilities(),
-            filter_chains: std::collections::HashMap::new(),
+            filter_chains: HashMap::new(),
             dsp_engine: DspEngine::new(),
             active_hardware_sink: None,
             active_hardware_source: None,
+            preferred_startup_sink: None,
+            preferred_startup_source: None,
             streamer_mode: false,
             mic_monitor_volume: 50,
+            last_known_hardware: (Vec::new(), Vec::new()),
         }
     }
 
-    fn state_file_path() -> PathBuf {
-        let base = dirs::runtime_dir()
-            .unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp")));
-        base.join("voicegg").join("modules.json")
+    /// Pre-configures preferred physical devices and streamer mode before `setup_virtual_devices()`
+    /// so virtual channels and the mic DSP worker launch with the right devices on the first pass.
+    pub fn configure_startup(
+        &mut self,
+        preferred_output: Option<&str>,
+        preferred_input: Option<&str>,
+        streamer_mode: bool,
+    ) {
+        self.preferred_startup_sink = preferred_output
+            .filter(|s| !s.is_empty() && *s != "default" && is_valid_physical_sink(s))
+            .map(String::from);
+        self.preferred_startup_source = preferred_input
+            .filter(|s| !s.is_empty() && *s != "default" && is_valid_physical_source(s))
+            .map(String::from);
+        self.streamer_mode = streamer_mode;
+    }
+
+    fn state_file_path() -> Option<PathBuf> {
+        secure_runtime_dir().ok().map(|dir| dir.join("modules.json"))
     }
 
     fn save_state(&self) {
-        let path = Self::state_file_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&self.state) {
-            let _ = fs::write(path, json);
+        if let Some(path) = Self::state_file_path() {
+            if let Ok(json) = serde_json::to_string_pretty(&self.state) {
+                if let Err(e) = write_file_atomic(&path, &json) {
+                    tracing::warn!("Failed to atomically persist graph state: {e}");
+                }
+            }
         }
     }
 
@@ -172,9 +487,35 @@ impl GraphManager {
         self.streamer_mode
     }
 
+    fn list_live_sinks() -> Vec<LiveNode> {
+        pactl_cmd()
+            .args(["list", "sinks", "short"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_short_nodes(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
+    fn list_live_sources() -> Vec<LiveNode> {
+        pactl_cmd()
+            .args(["list", "sources", "short"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_short_nodes(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
     /// Terminates any orphaned `parec` or `pacat` worker processes spawned by VoiceGG
-    /// by inspecting `/proc/<pid>/comm` and `/proc/<pid>/cmdline`.
+    /// belonging strictly to the current user's UID via `/proc/<pid>`.
     fn kill_orphaned_dsp_processes() {
+        let Ok(my_uid) = current_process_uid() else {
+            tracing::warn!("Could not determine current process UID; skipping orphan process cleanup");
+            return;
+        };
+        let my_pid = std::process::id();
+
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let file_name = entry.file_name();
@@ -182,6 +523,21 @@ impl GraphManager {
                 if !pid_str.chars().all(|c| c.is_ascii_digit()) {
                     continue;
                 }
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == my_pid {
+                    continue;
+                }
+
+                // Strict UID ownership filter: never signal processes owned by another user.
+                let Ok(meta) = fs::metadata(entry.path()) else {
+                    continue;
+                };
+                if meta.uid() != my_uid {
+                    continue;
+                }
+
                 let comm_path = entry.path().join("comm");
                 let cmdline_path = entry.path().join("cmdline");
                 if let Ok(comm) = fs::read_to_string(&comm_path) {
@@ -191,7 +547,7 @@ impl GraphManager {
                             let cmdline = String::from_utf8_lossy(&cmdline_bytes);
                             if cmdline.contains("VoiceGG") || cmdline.contains("voicegg_") {
                                 let _ = Command::new("kill")
-                                    .args(["-9", &pid_str])
+                                    .args(["-9", &pid.to_string()])
                                     .status();
                             }
                         }
@@ -212,231 +568,370 @@ impl GraphManager {
         Self::restore_and_unload_all(None, None);
     }
 
-    /// Unified routine to restore system audio, migrate all streams, unload modules,
-    /// reset quantum, and scrub WirePlumber persistent state.
-    fn restore_and_unload_all(
-        preferred_sink: Option<&str>,
-        preferred_source: Option<&str>,
-    ) {
-        // 1. Stop parec/pacat processes spawned by VoiceGG
-        Self::kill_orphaned_dsp_processes();
-
-        // 2. Resolve verified physical sink and source
-        let phys_sink = Self::resolve_physical_sink(preferred_sink);
-        let phys_source = Self::resolve_physical_source(preferred_source);
-
-        // 3. Set physical defaults FIRST so WirePlumber never dumps streams onto dying sinks
-        if let Some(ref sink) = phys_sink {
-            tracing::info!("Restoring system default sink to '{}'", sink);
-            let _ = pactl_cmd().args(["set-default-sink", sink]).output();
+    /// Updates WirePlumber 0.5's live `default` metadata so in-memory `WpState` immediately
+    /// switches away from VoiceGG virtual devices before modules are unloaded.
+    fn update_pipewire_default_metadata(phys_sink: Option<&str>, phys_source: Option<&str>) {
+        if let Some(sink) = phys_sink {
+            if validate_pw_node_name(sink).is_ok() {
+                let json = serde_json::json!({ "name": sink }).to_string();
+                let _ = pw_metadata_cmd()
+                    .args([
+                        "-n",
+                        "default",
+                        "0",
+                        "default.configured.audio.sink",
+                        &json,
+                        "Spa:String:JSON",
+                    ])
+                    .output();
+                let _ = pw_metadata_cmd()
+                    .args([
+                        "-n",
+                        "default",
+                        "0",
+                        "default.audio.sink",
+                        &json,
+                        "Spa:String:JSON",
+                    ])
+                    .output();
+            }
         }
-        if let Some(ref source) = phys_source {
-            tracing::info!("Restoring system default source to '{}'", source);
-            let _ = pactl_cmd().args(["set-default-source", source]).output();
+        if let Some(source) = phys_source {
+            if validate_pw_node_name(source).is_ok() {
+                let json = serde_json::json!({ "name": source }).to_string();
+                let _ = pw_metadata_cmd()
+                    .args([
+                        "-n",
+                        "default",
+                        "0",
+                        "default.configured.audio.source",
+                        &json,
+                        "Spa:String:JSON",
+                    ])
+                    .output();
+                let _ = pw_metadata_cmd()
+                    .args([
+                        "-n",
+                        "default",
+                        "0",
+                        "default.audio.source",
+                        &json,
+                        "Spa:String:JSON",
+                    ])
+                    .output();
+            }
         }
+    }
 
-        // 4. Migrate ALL active sink-inputs and source-outputs to physical hardware
-        if let Some(ref sink) = phys_sink {
-            Self::migrate_sink_inputs_to(sink);
-        }
-        if let Some(ref source) = phys_source {
-            Self::migrate_source_outputs_to(source);
-        }
+    /// Clears stale per-node `target.object` / `target.node` metadata keys for a specific object ID.
+    fn clear_node_target_metadata(obj_id: u32) {
+        let id_str = obj_id.to_string();
+        let _ = pw_metadata_cmd()
+            .args(["-n", "default", "-d", &id_str, "target.object"])
+            .output();
+        let _ = pw_metadata_cmd()
+            .args(["-n", "default", "-d", &id_str, "target.node"])
+            .output();
+    }
 
-        // 5. Unload all voicegg modules in reverse order
-        let state_path = Self::state_file_path();
-        if state_path.exists() {
-            if let Ok(content) = fs::read_to_string(&state_path) {
-                if let Ok(old_state) = serde_json::from_str::<GraphState>(&content) {
-                    for &id in old_state.loaded_modules.iter().rev() {
-                        let _ = pactl_cmd().args(["unload-module", &id.to_string()]).output();
+    /// Scans live `pw-metadata -n default` and deletes any stale `target.object` or `target.node`
+    /// entries still referencing VoiceGG sinks/sources.
+    fn clear_stale_voicegg_target_metadata() {
+        let Ok(output) = pw_metadata_cmd().args(["-n", "default"]).output() else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if !line.contains("voicegg_") && !line.contains("VoiceGG") {
+                continue;
+            }
+            let key = if line.contains("key:'target.object'") {
+                Some("target.object")
+            } else if line.contains("key:'target.node'") {
+                Some("target.node")
+            } else {
+                None
+            };
+            if let Some(k) = key {
+                if let Some(rest) = line.split("id:").nth(1) {
+                    if let Some(id_str) = rest.split_whitespace().next() {
+                        if let Ok(obj_id) = id_str.parse::<u32>() {
+                            let _ = pw_metadata_cmd()
+                                .args(["-n", "default", "-d", &obj_id.to_string(), k])
+                                .output();
+                        }
                     }
                 }
             }
-            let _ = fs::remove_file(&state_path);
+        }
+    }
+
+    /// 5-layer Chrome-safe restoration pipeline:
+    /// 1. Resolve verified live physical sink and source.
+    /// 2. Update PulseAudio defaults AND WirePlumber 0.5 live `pw-metadata` FIRST.
+    /// 3. Migrate all active user sink-inputs & source-outputs (with retry + Chrome un-wedge +
+    ///    clearing per-node `target.object`/`target.node` metadata) and wait 120ms for WirePlumber.
+    /// 4. Kill UID-filtered orphaned VoiceGG `parec`/`pacat` processes.
+    /// 5. Unload all VoiceGG modules in reverse order + final sweep.
+    /// 6. Reset `clock.force-quantum` to `0`.
+    /// 7. Atomically scrub WirePlumber persistent `default-nodes` and `stream-properties`.
+    fn restore_and_unload_all(preferred_sink: Option<&str>, preferred_source: Option<&str>) {
+        // Read saved state up front so we have loaded_modules and voicegg-muted stream IDs
+        let state_path = Self::state_file_path();
+        let saved_state: Option<GraphState> = state_path
+            .as_ref()
+            .filter(|p| p.exists())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|c| serde_json::from_str::<GraphState>(&c).ok());
+
+        let voicegg_muted_streams: HashSet<u32> = saved_state
+            .as_ref()
+            .map(|s| s.muted_sink_inputs.iter().copied().collect())
+            .unwrap_or_default();
+
+        // 1. Resolve verified live connected physical sink and source
+        let phys_sink = Self::resolve_physical_sink(preferred_sink);
+        let phys_source = Self::resolve_physical_source(preferred_source);
+
+        // 2. Set system defaults AND live WirePlumber 0.5 metadata FIRST so WirePlumber
+        //    never redirects streams onto dying virtual sinks
+        if let Some(ref sink) = phys_sink {
+            if validate_pw_node_name(sink).is_ok() {
+                tracing::info!("Restoring system default sink to '{}'", sink);
+                let _ = pactl_cmd().args(["set-default-sink", sink]).output();
+            }
+        }
+        if let Some(ref source) = phys_source {
+            if validate_pw_node_name(source).is_ok() {
+                tracing::info!("Restoring system default source to '{}'", source);
+                let _ = pactl_cmd().args(["set-default-source", source]).output();
+            }
+        }
+        Self::update_pipewire_default_metadata(phys_sink.as_deref(), phys_source.as_deref());
+
+        // 3. Migrate ALL active user sink-inputs & source-outputs BEFORE unloading modules
+        let mut migrated_any = false;
+        if let Some(ref sink) = phys_sink {
+            if Self::migrate_sink_inputs_to(sink, &voicegg_muted_streams) {
+                migrated_any = true;
+            }
+        }
+        if let Some(ref source) = phys_source {
+            if Self::migrate_source_outputs_to(source) {
+                migrated_any = true;
+            }
+        }
+        Self::clear_stale_voicegg_target_metadata();
+
+        // Wait 120ms so PipeWire/WirePlumber finishes re-linking Chrome/browser nodes to physical
+        // hardware before virtual sinks are destroyed.
+        if migrated_any || phys_sink.is_some() || phys_source.is_some() {
+            std::thread::sleep(Duration::from_millis(120));
         }
 
-        // Final sweep for any dangling VoiceGG modules
+        // 4. Kill any orphaned VoiceGG parec/pacat processes (strictly UID-filtered)
+        Self::kill_orphaned_dsp_processes();
+
+        // 5. Unload all VoiceGG modules in reverse order + final sweep
+        if let Some(ref old_state) = saved_state {
+            for &id in old_state.loaded_modules.iter().rev() {
+                let _ = pactl_cmd()
+                    .args(["unload-module", &id.to_string()])
+                    .output();
+            }
+        }
+        if let Some(ref sp) = state_path {
+            let _ = fs::remove_file(sp);
+        }
+
         if let Ok(output) = pactl_cmd().args(["list", "modules", "short"]).output() {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 if line.contains("voicegg_") || line.contains("VoiceGG") {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if let Some(id_str) = parts.first() {
+                    if let Some(id_str) = line.split('\t').next() {
                         if let Ok(id) = id_str.trim().parse::<u32>() {
                             tracing::info!("Sweep: unloading orphaned module {id}");
-                            let _ = pactl_cmd().args(["unload-module", &id.to_string()]).output();
+                            let _ = pactl_cmd()
+                                .args(["unload-module", &id.to_string()])
+                                .output();
                         }
                     }
                 }
             }
         }
 
-        // 6. Reset PipeWire quantum
-        let _ = Command::new("pw-metadata")
+        // 6. Reset PipeWire clock quantum override
+        let _ = pw_metadata_cmd()
             .args(["-n", "settings", "0", "clock.force-quantum", "0"])
             .output();
 
-        // 7. Scrub WirePlumber persistence
+        // 7. Atomically scrub WirePlumber persistent state
         Self::scrub_wireplumber_state(phys_sink.as_deref(), phys_source.as_deref());
     }
 
-    /// Resolves a genuine physical hardware sink that exists and does not belong to VoiceGG.
+    /// Resolves a genuine, CURRENTLY CONNECTED physical hardware sink that does not belong to VoiceGG.
     fn resolve_physical_sink(preferred: Option<&str>) -> Option<String> {
-        let is_valid_phys = |name: &str| -> bool {
-            !name.is_empty()
-                && !name.starts_with("voicegg_")
-                && !name.contains("voicegg_")
-                && !name.ends_with(".monitor")
-        };
-
-        if let Some(pref) = preferred {
-            if is_valid_phys(pref) {
-                return Some(pref.to_string());
-            }
+        let live_sinks = Self::list_live_sinks();
+        if live_sinks.is_empty() {
+            return None;
         }
 
-        // Check saved state file
-        let state_path = Self::state_file_path();
-        if let Ok(content) = fs::read_to_string(&state_path) {
-            if let Ok(state) = serde_json::from_str::<GraphState>(&content) {
-                if let Some(sink) = state.active_hardware_sink.or(state.original_default_sink) {
-                    if is_valid_phys(&sink) {
-                        return Some(sink);
+        let mut owned_candidates: Vec<String> = Vec::new();
+        if let Some(pref) = preferred {
+            owned_candidates.push(pref.to_string());
+        }
+
+        if let Some(state_path) = Self::state_file_path() {
+            if let Ok(content) = fs::read_to_string(&state_path) {
+                if let Ok(state) = serde_json::from_str::<GraphState>(&content) {
+                    if let Some(sink) = state.active_hardware_sink {
+                        owned_candidates.push(sink);
+                    }
+                    if let Some(sink) = state.original_default_sink {
+                        owned_candidates.push(sink);
                     }
                 }
             }
         }
 
-        // Check get-default-sink
         if let Ok(out) = pactl_cmd().arg("get-default-sink").output() {
             if out.status.success() {
                 let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if is_valid_phys(&name) {
-                    return Some(name);
+                if !name.is_empty() {
+                    owned_candidates.push(name);
                 }
             }
         }
 
-        // Scan list sinks short
-        if let Ok(output) = pactl_cmd().args(["list", "sinks", "short"]).output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut fallback = None;
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 2 {
-                    let name = parts[1].trim();
-                    if is_valid_phys(name) {
-                        if name.starts_with("alsa_output.") || name.starts_with("bluez_output.") {
-                            return Some(name.to_string());
-                        }
-                        if fallback.is_none() {
-                            fallback = Some(name.to_string());
-                        }
-                    }
-                }
-            }
-            if let Some(f) = fallback {
-                return Some(f);
-            }
-        }
-
-        None
+        let cand_refs: Vec<&str> = owned_candidates.iter().map(String::as_str).collect();
+        select_physical_sink(&live_sinks, &cand_refs)
     }
 
-    /// Resolves a genuine physical hardware source (mic) that exists and does not belong to VoiceGG.
+    /// Resolves a genuine, CURRENTLY CONNECTED physical hardware source (mic) that does not belong to VoiceGG.
     fn resolve_physical_source(preferred: Option<&str>) -> Option<String> {
-        let is_valid_phys = |name: &str| -> bool {
-            !name.is_empty()
-                && !name.starts_with("voicegg_")
-                && !name.contains("voicegg_")
-                && !name.ends_with(".monitor")
-                && !name.starts_with("alsa_output")
-        };
-
-        if let Some(pref) = preferred {
-            if is_valid_phys(pref) {
-                return Some(pref.to_string());
-            }
+        let live_sources = Self::list_live_sources();
+        if live_sources.is_empty() {
+            return None;
         }
 
-        // Check saved state file
-        let state_path = Self::state_file_path();
-        if let Ok(content) = fs::read_to_string(&state_path) {
-            if let Ok(state) = serde_json::from_str::<GraphState>(&content) {
-                if let Some(src) = state.active_hardware_source.or(state.original_default_source) {
-                    if is_valid_phys(&src) {
-                        return Some(src);
+        let mut owned_candidates: Vec<String> = Vec::new();
+        if let Some(pref) = preferred {
+            owned_candidates.push(pref.to_string());
+        }
+
+        if let Some(state_path) = Self::state_file_path() {
+            if let Ok(content) = fs::read_to_string(&state_path) {
+                if let Ok(state) = serde_json::from_str::<GraphState>(&content) {
+                    if let Some(src) = state.active_hardware_source {
+                        owned_candidates.push(src);
+                    }
+                    if let Some(src) = state.original_default_source {
+                        owned_candidates.push(src);
                     }
                 }
             }
         }
 
-        // Check get-default-source
         if let Ok(out) = pactl_cmd().arg("get-default-source").output() {
             if out.status.success() {
                 let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if is_valid_phys(&name) {
-                    return Some(name);
+                if !name.is_empty() {
+                    owned_candidates.push(name);
                 }
             }
         }
 
-        // Scan list sources short
-        if let Ok(output) = pactl_cmd().args(["list", "sources", "short"]).output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut fallback = None;
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 2 {
-                    let name = parts[1].trim();
-                    if is_valid_phys(name) {
-                        if name.starts_with("alsa_input.") || name.starts_with("bluez_input.") {
-                            return Some(name.to_string());
-                        }
-                        if fallback.is_none() {
-                            fallback = Some(name.to_string());
-                        }
-                    }
-                }
-            }
-            if let Some(f) = fallback {
-                return Some(f);
-            }
-        }
-
-        None
+        let cand_refs: Vec<&str> = owned_candidates.iter().map(String::as_str).collect();
+        select_physical_source(&live_sources, &cand_refs)
     }
 
-    /// Moves all active sink inputs attached to VoiceGG sinks back to the target physical sink.
-    fn migrate_sink_inputs_to(target_sink: &str) {
+    /// Detects whether a sink-input or source-output block belongs to internal VoiceGG workers/loopbacks.
+    fn is_internal_stream_block(block: &str) -> bool {
+        let lower = block.to_ascii_lowercase();
+        lower.contains("media.role = \"filter\"")
+            || lower.contains("node.link-group = \"loopback-")
+            || lower.contains("voicegg_loopback_")
+            || lower.contains("application.process.binary = \"pacat\"")
+            || lower.contains("application.process.binary = \"parec\"")
+            || lower.contains("application.name = \"voicegg")
+    }
+
+    /// Moves all active user sink inputs attached to VoiceGG sinks back to the verified physical sink,
+    /// retrying once on transient failure, clearing stale `target.object`/`target.node` metadata,
+    /// and un-wedging accidentally muted/zeroed Chrome/Chromium streams.
+    fn migrate_sink_inputs_to(
+        target_sink: &str,
+        voicegg_muted_streams: &HashSet<u32>,
+    ) -> bool {
+        if validate_pw_node_name(target_sink).is_err() {
+            return false;
+        }
+        let mut migrated_any = false;
         let sink_map = Self::get_sink_id_to_name_map();
         if let Ok(output) = pactl_cmd().args(["list", "sink-inputs"]).output() {
             let text = String::from_utf8_lossy(&output.stdout);
             for block in text.split("Sink Input #") {
-                if block.trim().is_empty() {
+                if block.trim().is_empty() || Self::is_internal_stream_block(block) {
                     continue;
                 }
-                let mut input_id = 0;
+                let mut input_id: u32 = 0;
                 let mut input_sink = String::new();
+                let mut object_id: Option<u32> = None;
+                let mut is_muted = false;
+                let mut is_zero_volume = false;
+                let mut app_name = String::new();
+                let mut binary_name = String::new();
+
+                if let Some(first_line) = block.lines().next() {
+                    input_id = first_line.trim().parse().unwrap_or(0);
+                }
 
                 for line in block.lines() {
                     let trimmed = line.trim();
                     if trimmed.starts_with("Sink: ") {
                         let s_str = trimmed.trim_start_matches("Sink: ").trim();
                         if let Ok(s_id) = s_str.parse::<u32>() {
-                            if let Some(name) = sink_map.get(&s_id) {
-                                input_sink = name.clone();
-                            } else {
-                                input_sink = s_str.to_string();
-                            }
+                            input_sink = sink_map
+                                .get(&s_id)
+                                .cloned()
+                                .unwrap_or_else(|| s_str.to_string());
                         } else {
                             input_sink = s_str.to_string();
                         }
+                    } else if trimmed == "Mute: yes" {
+                        is_muted = true;
+                    } else if trimmed.starts_with("Volume: ") {
+                        // Detect completely zeroed volume (e.g. "0 /   0% / -inf dB")
+                        let has_nonzero_pct = trimmed.split('/').any(|part| {
+                            let p = part.trim();
+                            p.ends_with('%')
+                                && p.trim_end_matches('%')
+                                    .trim()
+                                    .parse::<u32>()
+                                    .is_ok_and(|v| v > 0)
+                        });
+                        if !has_nonzero_pct && trimmed.contains('%') {
+                            is_zero_volume = true;
+                        }
+                    } else if trimmed.starts_with("object.id = \"") {
+                        let oid_str = trimmed
+                            .trim_start_matches("object.id = \"")
+                            .trim_end_matches('"');
+                        object_id = oid_str.parse::<u32>().ok();
+                    } else if trimmed.starts_with("application.name = \"") {
+                        app_name = trimmed
+                            .trim_start_matches("application.name = \"")
+                            .trim_end_matches('"')
+                            .to_string();
+                    } else if trimmed.starts_with("application.process.binary = \"") {
+                        binary_name = trimmed
+                            .trim_start_matches("application.process.binary = \"")
+                            .trim_end_matches('"')
+                            .to_string();
                     }
-                }
-                if let Some(first_line) = block.lines().next() {
-                    input_id = first_line.trim().parse().unwrap_or(0);
                 }
 
                 if input_id > 0
@@ -445,48 +940,117 @@ impl GraphManager {
                         || block.contains("voicegg_sink_"))
                 {
                     tracing::info!(
-                        "Migrating sink-input {} from '{}' to '{}'",
+                        "Migrating sink-input {} ({}) from '{}' to '{}'",
                         input_id,
+                        app_name,
                         input_sink,
                         target_sink
                     );
-                    let _ = pactl_cmd()
-                        .args(["move-sink-input", &input_id.to_string(), target_sink])
-                        .output();
+                    let id_str = input_id.to_string();
+                    let moved = match pactl_cmd()
+                        .args(["move-sink-input", &id_str, target_sink])
+                        .output()
+                    {
+                        Ok(out) if out.status.success() => true,
+                        _ => {
+                            std::thread::sleep(Duration::from_millis(25));
+                            pactl_cmd()
+                                .args(["move-sink-input", &id_str, target_sink])
+                                .output()
+                                .is_ok_and(|out| out.status.success())
+                        }
+                    };
+                    if moved {
+                        migrated_any = true;
+                    } else {
+                        tracing::warn!(
+                            "Failed to migrate sink-input {} to '{}' after retry",
+                            input_id,
+                            target_sink
+                        );
+                    }
+
+                    // Clear stale per-node target.object / target.node metadata
+                    if let Some(oid) = object_id {
+                        Self::clear_node_target_metadata(oid);
+                    }
+
+                    // Un-wedge streams muted by VoiceGG or Chrome/Chromium wedged at Mute:yes + 0%
+                    let app_lower = app_name.to_ascii_lowercase();
+                    let bin_lower = binary_name.to_ascii_lowercase();
+                    let is_chromium = bin_lower.contains("chrome")
+                        || bin_lower.contains("chromium")
+                        || bin_lower.contains("brave")
+                        || app_lower.contains("chrome")
+                        || app_lower.contains("chromium")
+                        || app_lower.contains("brave");
+
+                    let muted_by_voicegg = voicegg_muted_streams.contains(&input_id);
+                    if muted_by_voicegg {
+                        tracing::info!(
+                            "Unmuting sink-input {} previously muted by VoiceGG",
+                            input_id
+                        );
+                        let _ = pactl_cmd()
+                            .args(["set-sink-input-mute", &id_str, "0"])
+                            .output();
+                    } else if is_chromium && is_muted && is_zero_volume {
+                        tracing::info!(
+                            "Un-wedging Chromium sink-input {} stuck at Mute:yes / 0%",
+                            input_id
+                        );
+                        let _ = pactl_cmd()
+                            .args(["set-sink-input-mute", &id_str, "0"])
+                            .output();
+                        let _ = pactl_cmd()
+                            .args(["set-sink-input-volume", &id_str, "100%"])
+                            .output();
+                    }
                 }
             }
         }
+        migrated_any
     }
 
-    /// Moves all active source outputs attached to VoiceGG sources back to the target physical source.
-    fn migrate_source_outputs_to(target_source: &str) {
+    /// Moves all active user source outputs attached to VoiceGG sources back to the verified physical source.
+    fn migrate_source_outputs_to(target_source: &str) -> bool {
+        if validate_pw_node_name(target_source).is_err() {
+            return false;
+        }
+        let mut migrated_any = false;
         let source_map = Self::get_source_id_to_name_map();
         if let Ok(output) = pactl_cmd().args(["list", "source-outputs"]).output() {
             let text = String::from_utf8_lossy(&output.stdout);
             for block in text.split("Source Output #") {
-                if block.trim().is_empty() {
+                if block.trim().is_empty() || Self::is_internal_stream_block(block) {
                     continue;
                 }
-                let mut output_id = 0;
+                let mut output_id: u32 = 0;
                 let mut output_source = String::new();
+                let mut object_id: Option<u32> = None;
+
+                if let Some(first_line) = block.lines().next() {
+                    output_id = first_line.trim().parse().unwrap_or(0);
+                }
 
                 for line in block.lines() {
                     let trimmed = line.trim();
                     if trimmed.starts_with("Source: ") {
                         let s_str = trimmed.trim_start_matches("Source: ").trim();
                         if let Ok(s_id) = s_str.parse::<u32>() {
-                            if let Some(name) = source_map.get(&s_id) {
-                                output_source = name.clone();
-                            } else {
-                                output_source = s_str.to_string();
-                            }
+                            output_source = source_map
+                                .get(&s_id)
+                                .cloned()
+                                .unwrap_or_else(|| s_str.to_string());
                         } else {
                             output_source = s_str.to_string();
                         }
+                    } else if trimmed.starts_with("object.id = \"") {
+                        let oid_str = trimmed
+                            .trim_start_matches("object.id = \"")
+                            .trim_end_matches('"');
+                        object_id = oid_str.parse::<u32>().ok();
                     }
-                }
-                if let Some(first_line) = block.lines().next() {
-                    output_id = first_line.trim().parse().unwrap_or(0);
                 }
 
                 if output_id > 0
@@ -500,25 +1064,56 @@ impl GraphManager {
                         output_source,
                         target_source
                     );
-                    let _ = pactl_cmd()
-                        .args(["move-source-output", &output_id.to_string(), target_source])
-                        .output();
+                    let id_str = output_id.to_string();
+                    let moved = match pactl_cmd()
+                        .args(["move-source-output", &id_str, target_source])
+                        .output()
+                    {
+                        Ok(out) if out.status.success() => true,
+                        _ => {
+                            std::thread::sleep(Duration::from_millis(25));
+                            pactl_cmd()
+                                .args(["move-source-output", &id_str, target_source])
+                                .output()
+                                .is_ok_and(|out| out.status.success())
+                        }
+                    };
+                    if moved {
+                        migrated_any = true;
+                    } else {
+                        tracing::warn!(
+                            "Failed to migrate source-output {} to '{}' after retry",
+                            output_id,
+                            target_source
+                        );
+                    }
+
+                    if let Some(oid) = object_id {
+                        Self::clear_node_target_metadata(oid);
+                    }
                 }
             }
         }
+        migrated_any
     }
 
     /// Scrubs WirePlumber's persistent state files (`stream-properties` and `default-nodes`)
     /// removing any target overrides pointing to VoiceGG virtual sinks/sources.
+    /// Returns early without touching `/tmp` if user state/home directory cannot be resolved.
     pub fn scrub_wireplumber_state(phys_sink: Option<&str>, phys_source: Option<&str>) {
-        let base_dir = dirs::state_dir()
-            .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let Some(base_dir) =
+            dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
+        else {
+            tracing::warn!(
+                "Neither XDG_STATE_HOME nor HOME resolved; skipping WirePlumber state scrub"
+            );
+            return;
+        };
         let wp_dir = base_dir.join("wireplumber");
         Self::scrub_wireplumber_in_dir(&wp_dir, phys_sink, phys_source);
     }
 
-    /// Scrubs WirePlumber state files in a specified directory (usable for testing and production).
+    /// Atomically scrubs WirePlumber state files in a specified directory (skips write if unchanged).
     pub fn scrub_wireplumber_in_dir(
         wp_dir: &Path,
         phys_sink: Option<&str>,
@@ -527,6 +1122,9 @@ impl GraphManager {
         if !wp_dir.exists() {
             return;
         }
+
+        let safe_sink = phys_sink.filter(|s| is_valid_physical_sink(s));
+        let safe_source = phys_source.filter(|s| is_valid_physical_source(s));
 
         // 1. Scrub default-nodes
         let default_nodes_path = wp_dir.join("default-nodes");
@@ -537,7 +1135,7 @@ impl GraphManager {
                     let trimmed = line.trim();
                     if trimmed.starts_with("default.configured.audio.sink=") {
                         if trimmed.contains("voicegg_") || trimmed.contains("VoiceGG") {
-                            if let Some(sink) = phys_sink {
+                            if let Some(sink) = safe_sink {
                                 cleaned_lines.push(format!("default.configured.audio.sink={sink}"));
                             }
                         } else {
@@ -545,8 +1143,9 @@ impl GraphManager {
                         }
                     } else if trimmed.starts_with("default.configured.audio.source=") {
                         if trimmed.contains("voicegg_") || trimmed.contains("VoiceGG") {
-                            if let Some(src) = phys_source {
-                                cleaned_lines.push(format!("default.configured.audio.source={src}"));
+                            if let Some(src) = safe_source {
+                                cleaned_lines
+                                    .push(format!("default.configured.audio.source={src}"));
                             }
                         } else {
                             cleaned_lines.push(line.to_string());
@@ -558,8 +1157,14 @@ impl GraphManager {
                         cleaned_lines.push(line.to_string());
                     }
                 }
-                let new_content = cleaned_lines.join("\n") + "\n";
-                let _ = fs::write(&default_nodes_path, new_content);
+                let new_content = if cleaned_lines.is_empty() {
+                    String::new()
+                } else {
+                    cleaned_lines.join("\n") + "\n"
+                };
+                if new_content != content {
+                    let _ = write_file_atomic(&default_nodes_path, &new_content);
+                }
             }
         }
 
@@ -585,18 +1190,20 @@ impl GraphManager {
                             continue;
                         }
 
-                        // If the value JSON contains voicegg, scrub the "target" property
+                        // If the value JSON contains voicegg, scrub target / target.object / target.node
                         if val.contains("voicegg_") || val.contains("VoiceGG") {
                             if let Ok(mut json_val) = serde_json::from_str::<serde_json::Value>(val)
                             {
                                 if let Some(obj) = json_val.as_object_mut() {
-                                    if let Some(target) =
-                                        obj.get("target").and_then(|t| t.as_str())
-                                    {
-                                        if target.contains("voicegg_")
-                                            || target.contains("VoiceGG")
-                                        {
-                                            obj.remove("target");
+                                    for prop in ["target", "target.object", "target.node"] {
+                                        let points_to_voicegg = obj
+                                            .get(prop)
+                                            .and_then(|t| t.as_str())
+                                            .is_some_and(|t| {
+                                                t.contains("voicegg_") || t.contains("VoiceGG")
+                                            });
+                                        if points_to_voicegg {
+                                            obj.remove(prop);
                                         }
                                     }
                                 }
@@ -612,8 +1219,14 @@ impl GraphManager {
                         cleaned_lines.push(line.to_string());
                     }
                 }
-                let new_content = cleaned_lines.join("\n") + "\n";
-                let _ = fs::write(&stream_props_path, new_content);
+                let new_content = if cleaned_lines.is_empty() {
+                    String::new()
+                } else {
+                    cleaned_lines.join("\n") + "\n"
+                };
+                if new_content != content {
+                    let _ = write_file_atomic(&stream_props_path, &new_content);
+                }
             }
         }
     }
@@ -627,10 +1240,13 @@ impl GraphManager {
     }
 
     fn load_null_sink(&mut self, name: &str, desc: &str, is_source: bool) -> Result<u32> {
+        validate_node_name(name)?;
+        validate_description(desc)?;
+
         let prop_arg = if is_source {
-            format!("sink_properties=media.class=Audio/Source/Virtual device.description='{desc}'")
+            format!("sink_properties=\"media.class='Audio/Source/Virtual' device.description='{desc}'\"")
         } else {
-            format!("sink_properties=device.description='{desc}'")
+            format!("sink_properties=\"device.description='{desc}'\"")
         };
         let name_arg = format!("sink_name={name}");
 
@@ -657,9 +1273,13 @@ impl GraphManager {
     }
 
     fn load_remap_source(&mut self, master: &str, name: &str, desc: &str) -> Result<u32> {
+        validate_node_name(master)?;
+        validate_node_name(name)?;
+        validate_description(desc)?;
+
         let master_arg = format!("master={master}");
         let name_arg = format!("source_name={name}");
-        let prop_arg = format!("source_properties=device.description='{desc}'");
+        let prop_arg = format!("source_properties=\"device.description='{desc}'\"");
 
         let output = pactl_cmd()
             .args([
@@ -671,7 +1291,9 @@ impl GraphManager {
             ])
             .output()
             .map_err(|e| {
-                PwError::Generic(format!("Failed to execute pactl load-module remap-source: {e}"))
+                PwError::Generic(format!(
+                    "Failed to execute pactl load-module remap-source: {e}"
+                ))
             })?;
 
         if !output.status.success() {
@@ -692,6 +1314,10 @@ impl GraphManager {
     }
 
     fn load_loopback(&mut self, source: &str, sink: &str, node_name: &str) -> Result<u32> {
+        validate_node_name(source)?;
+        validate_node_name(sink)?;
+        validate_node_name(node_name)?;
+
         // SAFETY GUARD: Check for cycles before creating loopback
         if self.cycle_detector.would_cycle(source, sink) {
             return Err(PwError::Generic(format!(
@@ -701,12 +1327,12 @@ impl GraphManager {
 
         let src_arg = format!("source={source}");
         let sink_arg = format!("sink={sink}");
-        let sink_input_props = format!(
-            "sink_input_properties=media.role='filter' node.passive='true' node.name='{node_name}'"
-        );
-        let source_output_props = format!(
-            "source_output_properties=media.role='filter' node.passive='true' node.name='{node_name}'"
-        );
+        // Keep media.role='filter' and node.name so UI/router filters hide internal loopback,
+        // without setting node.passive='true' which prevents PipeWire from waking the physical DAC.
+        let sink_input_props =
+            format!("sink_input_properties=\"media.role='filter' node.name='{node_name}'\"");
+        let source_output_props =
+            format!("source_output_properties=\"media.role='filter' node.name='{node_name}'\"");
 
         let output = pactl_cmd()
             .args([
@@ -737,89 +1363,143 @@ impl GraphManager {
 
         self.cycle_detector
             .add_edge(source.to_string(), sink.to_string());
+        self.loopback_edges
+            .insert(module_id, (source.to_string(), sink.to_string()));
         self.state.loaded_modules.push(module_id);
         self.save_state();
         Ok(module_id)
     }
 
-    /// Sets up all VoiceGG virtual sinks, sources, and internal loopback links.
+    fn unload_module_tracked(&mut self, mod_id: u32) {
+        let _ = pactl_cmd()
+            .args(["unload-module", &mod_id.to_string()])
+            .output();
+        self.state.loaded_modules.retain(|&id| id != mod_id);
+        if let Some((from, to)) = self.loopback_edges.remove(&mod_id) {
+            self.cycle_detector.remove_edge(&from, &to);
+        }
+    }
+
+    fn snapshot_hardware_devices(
+        live_sinks: &[LiveNode],
+        live_sources: &[LiveNode],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut sinks: Vec<String> = live_sinks
+            .iter()
+            .filter(|n| is_valid_physical_sink(&n.name))
+            .map(|n| n.name.clone())
+            .collect();
+        sinks.sort();
+
+        let mut sources: Vec<String> = live_sources
+            .iter()
+            .filter(|n| is_valid_physical_source(&n.name))
+            .map(|n| n.name.clone())
+            .collect();
+        sources.sort();
+
+        (sinks, sources)
+    }
+
+    /// Sets up all VoiceGG virtual sinks, sources, DSP workers, and internal master loopback link.
     pub fn setup_virtual_devices(&mut self) -> Result<()> {
         tracing::info!("Creating VoiceGG virtual channels in PipeWire...");
+        self.torn_down = false;
+        self.initialized = true;
 
-        // 1. Detect physical default sink
-        if self.state.original_default_sink.is_none() {
-            if let Ok(out) = pactl_cmd().arg("get-default-sink").output() {
-                if out.status.success() {
-                    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !name.is_empty() && !name.starts_with("voicegg_") {
-                        self.state.original_default_sink = Some(name.clone());
-                        self.active_hardware_sink = Some(name.clone());
-                        self.state.active_hardware_sink = Some(name);
-                    }
-                }
+        let live_sinks = Self::list_live_sinks();
+        let live_sources = Self::list_live_sources();
+        self.last_known_hardware = Self::snapshot_hardware_devices(&live_sinks, &live_sources);
+
+        // 1. Detect and verify live physical default sink
+        let system_default_sink = pactl_cmd()
+            .arg("get-default-sink")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| is_valid_physical_sink(s) && live_sinks.iter().any(|n| n.name == *s));
+
+        if self.state.original_default_sink.is_none()
+            || !self
+                .state
+                .original_default_sink
+                .as_deref()
+                .is_some_and(|s| live_sinks.iter().any(|n| n.name == s))
+        {
+            let mut cands: Vec<&str> = Vec::new();
+            if let Some(ref sys) = system_default_sink {
+                cands.push(sys.as_str());
+            }
+            if let Some(found) = select_physical_sink(&live_sinks, &cands) {
+                self.state.original_default_sink = Some(found);
             }
         }
 
-        let needs_sink_fallback = match &self.state.original_default_sink {
-            None => true,
-            Some(s) => s.is_empty() || s.starts_with("voicegg_"),
-        };
-        if needs_sink_fallback {
-            if let Ok(devices) = self.list_devices() {
-                if let Some(dev) = devices
-                    .iter()
-                    .find(|d| {
-                        d.device_type == DeviceType::Sink
-                            && (d.name.starts_with("alsa_output.")
-                                || d.name.starts_with("bluez_output."))
-                    })
-                    .or_else(|| devices.iter().find(|d| d.device_type == DeviceType::Sink))
-                {
-                    tracing::info!("Selected physical hardware sink: {}", dev.name);
-                    self.state.original_default_sink = Some(dev.name.clone());
-                    self.active_hardware_sink = Some(dev.name.clone());
-                    self.state.active_hardware_sink = Some(dev.name.clone());
-                }
+        {
+            let mut active_cands: Vec<&str> = Vec::new();
+            if let Some(ref pref) = self.preferred_startup_sink {
+                active_cands.push(pref.as_str());
+            }
+            if let Some(ref cur) = self.active_hardware_sink {
+                active_cands.push(cur.as_str());
+            }
+            if let Some(ref orig) = self.state.original_default_sink {
+                active_cands.push(orig.as_str());
+            }
+            if let Some(ref sys) = system_default_sink {
+                active_cands.push(sys.as_str());
+            }
+            if let Some(verified_sink) = select_physical_sink(&live_sinks, &active_cands) {
+                tracing::info!("Selected verified live physical sink: {}", verified_sink);
+                self.active_hardware_sink = Some(verified_sink.clone());
+                self.state.active_hardware_sink = Some(verified_sink);
             }
         }
 
-        // Detect physical default source
-        if self.state.original_default_source.is_none() {
-            if let Ok(out) = pactl_cmd().arg("get-default-source").output() {
-                if out.status.success() {
-                    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !name.is_empty()
-                        && !name.starts_with("voicegg_")
-                        && !name.ends_with(".monitor")
-                    {
-                        self.state.original_default_source = Some(name.clone());
-                        self.active_hardware_source = Some(name.clone());
-                        self.state.active_hardware_source = Some(name);
-                    }
-                }
+        // Detect and verify live physical default source
+        let system_default_source = pactl_cmd()
+            .arg("get-default-source")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| is_valid_physical_source(s) && live_sources.iter().any(|n| n.name == *s));
+
+        if self.state.original_default_source.is_none()
+            || !self
+                .state
+                .original_default_source
+                .as_deref()
+                .is_some_and(|s| live_sources.iter().any(|n| n.name == s))
+        {
+            let mut cands: Vec<&str> = Vec::new();
+            if let Some(ref sys) = system_default_source {
+                cands.push(sys.as_str());
+            }
+            if let Some(found) = select_physical_source(&live_sources, &cands) {
+                self.state.original_default_source = Some(found);
             }
         }
 
-        let needs_source_fallback = match &self.state.original_default_source {
-            None => true,
-            Some(s) => s.is_empty() || s.starts_with("voicegg_") || s.ends_with(".monitor"),
-        };
-        if needs_source_fallback {
-            if let Ok(devices) = self.list_devices() {
-                if let Some(dev) = devices
-                    .iter()
-                    .find(|d| {
-                        d.device_type == DeviceType::Source
-                            && (d.name.starts_with("alsa_input.")
-                                || d.name.starts_with("bluez_input."))
-                    })
-                    .or_else(|| devices.iter().find(|d| d.device_type == DeviceType::Source))
-                {
-                    tracing::info!("Selected physical hardware source: {}", dev.name);
-                    self.state.original_default_source = Some(dev.name.clone());
-                    self.active_hardware_source = Some(dev.name.clone());
-                    self.state.active_hardware_source = Some(dev.name.clone());
-                }
+        {
+            let mut active_cands: Vec<&str> = Vec::new();
+            if let Some(ref pref) = self.preferred_startup_source {
+                active_cands.push(pref.as_str());
+            }
+            if let Some(ref cur) = self.active_hardware_source {
+                active_cands.push(cur.as_str());
+            }
+            if let Some(ref orig) = self.state.original_default_source {
+                active_cands.push(orig.as_str());
+            }
+            if let Some(ref sys) = system_default_source {
+                active_cands.push(sys.as_str());
+            }
+            if let Some(verified_source) = select_physical_source(&live_sources, &active_cands) {
+                tracing::info!("Selected verified live physical source: {}", verified_source);
+                self.active_hardware_source = Some(verified_source.clone());
+                self.state.active_hardware_source = Some(verified_source);
             }
         }
 
@@ -838,6 +1518,29 @@ impl GraphManager {
             "VoiceGG Processed Microphone",
         )?;
 
+        // Single-Stage Volume Law: pin all virtual channel sinks and mic source at unity 100%
+        // so DSP workers perform the single clean linear volume scaling without double attenuation.
+        for sink_name in [
+            "voicegg_sink_game",
+            "voicegg_sink_chat",
+            "voicegg_sink_media",
+            "voicegg_sink_aux",
+            "voicegg_mic_sink",
+        ] {
+            let _ = pactl_cmd()
+                .args(["set-sink-volume", sink_name, "100%"])
+                .output();
+            let _ = pactl_cmd()
+                .args(["set-sink-mute", sink_name, "0"])
+                .output();
+        }
+        let _ = pactl_cmd()
+            .args(["set-source-volume", "voicegg_source_mic", "100%"])
+            .output();
+        let _ = pactl_cmd()
+            .args(["set-source-mute", "voicegg_source_mic", "0"])
+            .output();
+
         // Only create stream mix if streamer_mode is true
         if self.streamer_mode {
             self.load_null_sink(
@@ -851,6 +1554,9 @@ impl GraphManager {
                 "VoiceGG Stream Mix",
             )?;
             self.state.stream_mix_module = Some(mod_id);
+            let _ = pactl_cmd()
+                .args(["set-sink-volume", "voicegg_stream_mix_sink", "100%"])
+                .output();
         }
 
         // 3. Link voicegg_sink_master.monitor to active hardware sink with loopback
@@ -871,8 +1577,11 @@ impl GraphManager {
             }
         }
 
-        // 4. Initialize dsp_engine and spawn stereo DSP workers for playback channels
+        // 4. Initialize dsp_engine, bind sidetone/mic-test sink, and spawn stereo DSP workers
         self.dsp_engine = DspEngine::new();
+        self.dsp_engine
+            .set_mic_monitor_sink(self.active_hardware_sink.clone());
+
         for ch in [
             ChannelId::Game,
             ChannelId::Chat,
@@ -891,30 +1600,43 @@ impl GraphManager {
             .or(self.state.original_default_source.as_ref())
             .cloned();
 
-        self.dsp_engine.spawn_mic_worker(
-            physical_source.as_deref(),
-            Some("voicegg_mic_sink"),
-        );
+        self.dsp_engine
+            .spawn_mic_worker(physical_source.as_deref(), Some("voicegg_mic_sink"));
 
         // 6. Set VoiceGG as system default sink & source for instant routing
-        let _ = pactl_cmd().args(["set-default-sink", "voicegg_sink_game"]).output();
-        let _ = pactl_cmd().args(["set-default-source", "voicegg_source_mic"]).output();
+        let _ = pactl_cmd()
+            .args(["set-default-sink", "voicegg_sink_game"])
+            .output();
+        let _ = pactl_cmd()
+            .args(["set-default-source", "voicegg_source_mic"])
+            .output();
 
-        tracing::info!("VoiceGG virtual devices created reliably. System defaults updated to VoiceGG.");
+        self.save_state();
+        tracing::info!(
+            "VoiceGG virtual devices created reliably. System defaults updated to VoiceGG."
+        );
         Ok(())
     }
 
     /// Destroys all VoiceGG virtual devices and restores original default audio devices.
+    /// Guarded so duplicate teardown invocations are safe no-ops until `setup_virtual_devices()` runs again.
     pub fn teardown_virtual_devices(&mut self) -> Result<()> {
+        if self.torn_down {
+            tracing::debug!("VoiceGG virtual devices already torn down; skipping duplicate call");
+            return Ok(());
+        }
+        self.torn_down = true;
         tracing::info!("Tearing down VoiceGG virtual devices...");
 
-        // 1. Stop all DSP engine workers first so parec/pacat streams close
+        // 1. Stop mic test & all DSP engine workers first so parec/pacat streams close cleanly
+        self.dsp_engine.stop_mic_test();
+        self.dsp_engine.set_mic_monitor(false, self.mic_monitor_volume);
         self.dsp_engine.stop_all();
 
         // 2. Clear filter chains
         self.filter_chains.clear();
 
-        // 3. Run unified restoration pipeline
+        // 3. Run unified 5-layer Chrome-safe restoration pipeline
         let pref_sink = self
             .active_hardware_sink
             .as_deref()
@@ -931,10 +1653,156 @@ impl GraphManager {
         self.state.mic_input_module = None;
         self.state.mic_monitor_module = None;
         self.state.stream_mix_module = None;
+        self.state.muted_sink_inputs.clear();
         self.cycle_detector.clear();
+        self.loopback_edges.clear();
 
         tracing::info!("VoiceGG teardown complete. System audio restored to original state.");
         Ok(())
+    }
+
+    /// Resets internal module tracking after an external PipeWire daemon restart
+    /// so `setup_virtual_devices()` can rebuild the graph cleanly.
+    pub fn reset_for_pipewire_restart(&mut self) {
+        self.dsp_engine.stop_mic_test();
+        self.dsp_engine.stop_all();
+        self.filter_chains.clear();
+        self.state.loaded_modules.clear();
+        self.state.master_output_module = None;
+        self.state.mic_input_module = None;
+        self.state.mic_monitor_module = None;
+        self.state.stream_mix_module = None;
+        self.cycle_detector.clear();
+        self.loopback_edges.clear();
+        self.torn_down = false;
+    }
+
+    /// Checks whether essential VoiceGG virtual sinks/sources are still alive in PipeWire
+    /// and whether the connected physical hardware device set has changed (hotplug/unplug).
+    /// Returns `(virtual_sinks_alive, hardware_changed)`.
+    pub fn check_health_and_devices(&mut self) -> (bool, bool) {
+        if self.torn_down {
+            return (false, false);
+        }
+
+        let live_sinks = Self::list_live_sinks();
+        let live_sources = Self::list_live_sources();
+
+        let required_sinks = [
+            "voicegg_sink_master",
+            "voicegg_sink_game",
+            "voicegg_sink_chat",
+            "voicegg_sink_media",
+            "voicegg_sink_aux",
+            "voicegg_mic_sink",
+        ];
+
+        let mut virtual_sinks_alive = required_sinks
+            .iter()
+            .all(|req| live_sinks.iter().any(|n| n.name == *req))
+            && live_sources
+                .iter()
+                .any(|n| n.name == "voicegg_source_mic");
+
+        if self.streamer_mode && virtual_sinks_alive {
+            virtual_sinks_alive = live_sinks
+                .iter()
+                .any(|n| n.name == "voicegg_stream_mix_sink")
+                && live_sources
+                    .iter()
+                    .any(|n| n.name == "voicegg_source_stream_mix");
+        }
+
+        let current_hw = Self::snapshot_hardware_devices(&live_sinks, &live_sources);
+        let active_sink_missing = self
+            .active_hardware_sink
+            .as_deref()
+            .is_some_and(|s| !live_sinks.iter().any(|n| n.name == s));
+        let active_source_missing = self
+            .active_hardware_source
+            .as_deref()
+            .is_some_and(|s| !live_sources.iter().any(|n| n.name == s));
+
+        let hardware_changed =
+            current_hw != self.last_known_hardware || active_sink_missing || active_source_missing;
+
+        if current_hw != self.last_known_hardware {
+            self.last_known_hardware = current_hw;
+        }
+
+        (virtual_sinks_alive, hardware_changed)
+    }
+
+    /// Reconciles active hardware output/input devices after hotplug or unplug events:
+    /// - Restores `preferred_output` / `preferred_input` automatically if reconnected.
+    /// - Seamlessly fails over to a verified connected physical device if the active device vanished.
+    pub fn reconcile_hardware_devices(
+        &mut self,
+        preferred_output: Option<&str>,
+        preferred_input: Option<&str>,
+    ) {
+        let live_sinks = Self::list_live_sinks();
+        let live_sources = Self::list_live_sources();
+
+        // Output sink reconciliation
+        let pref_sink = preferred_output
+            .filter(|s| !s.is_empty() && *s != "default" && is_valid_physical_sink(s));
+        let pref_sink_live = pref_sink.is_some_and(|p| live_sinks.iter().any(|n| n.name == p));
+        let active_sink_live = self
+            .active_hardware_sink
+            .as_deref()
+            .is_some_and(|s| live_sinks.iter().any(|n| n.name == s));
+
+        if pref_sink_live {
+            if let Some(p) = pref_sink {
+                if self.active_hardware_sink.as_deref() != Some(p) {
+                    tracing::info!("Preferred output sink '{}' reconnected; switching back", p);
+                    let _ = self.set_output_sink(p);
+                }
+            }
+        } else if !active_sink_live {
+            let mut cands: Vec<&str> = Vec::new();
+            if let Some(ref orig) = self.state.original_default_sink {
+                cands.push(orig.as_str());
+            }
+            if let Some(fallback) = select_physical_sink(&live_sinks, &cands) {
+                tracing::warn!(
+                    "Active output sink disappeared; failing over to connected sink '{}'",
+                    fallback
+                );
+                let _ = self.set_output_sink(&fallback);
+            }
+        }
+
+        // Input source reconciliation
+        let pref_src = preferred_input
+            .filter(|s| !s.is_empty() && *s != "default" && is_valid_physical_source(s));
+        let pref_src_live = pref_src.is_some_and(|p| live_sources.iter().any(|n| n.name == p));
+        let active_src_live = self
+            .active_hardware_source
+            .as_deref()
+            .is_some_and(|s| live_sources.iter().any(|n| n.name == s));
+
+        if pref_src_live {
+            if let Some(p) = pref_src {
+                if self.active_hardware_source.as_deref() != Some(p) {
+                    tracing::info!("Preferred microphone '{}' reconnected; switching back", p);
+                    let _ = self.set_input_source(p);
+                }
+            }
+        } else if !active_src_live {
+            let mut cands: Vec<&str> = Vec::new();
+            if let Some(ref orig) = self.state.original_default_source {
+                cands.push(orig.as_str());
+            }
+            if let Some(fallback) = select_physical_source(&live_sources, &cands) {
+                tracing::warn!(
+                    "Active microphone source disappeared; failing over to connected source '{}'",
+                    fallback
+                );
+                let _ = self.set_input_source(&fallback);
+            }
+        }
     }
 
     /// Discovers physical hardware audio devices (sinks and sources), filtering out VoiceGG virtual devices.
@@ -946,18 +1814,22 @@ impl GraphManager {
             .clone()
             .or_else(|| self.state.original_default_sink.clone())
             .or_else(|| {
-                pactl_cmd().arg("get-default-sink").output().ok().and_then(|out| {
-                    if out.status.success() {
-                        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if !name.is_empty() && !name.starts_with("voicegg_") {
-                            Some(name)
+                pactl_cmd()
+                    .arg("get-default-sink")
+                    .output()
+                    .ok()
+                    .and_then(|out| {
+                        if out.status.success() {
+                            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !name.is_empty() && !name.starts_with("voicegg_") {
+                                Some(name)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
-                    }
-                })
+                    })
             });
 
         let default_source = self
@@ -965,21 +1837,25 @@ impl GraphManager {
             .clone()
             .or_else(|| self.state.original_default_source.clone())
             .or_else(|| {
-                pactl_cmd().arg("get-default-source").output().ok().and_then(|out| {
-                    if out.status.success() {
-                        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if !name.is_empty()
-                            && !name.starts_with("voicegg_")
-                            && !name.ends_with(".monitor")
-                        {
-                            Some(name)
+                pactl_cmd()
+                    .arg("get-default-source")
+                    .output()
+                    .ok()
+                    .and_then(|out| {
+                        if out.status.success() {
+                            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !name.is_empty()
+                                && !name.starts_with("voicegg_")
+                                && !name.ends_with(".monitor")
+                            {
+                                Some(name)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
-                    }
-                })
+                    })
             });
 
         // Output Sinks
@@ -1029,7 +1905,7 @@ impl GraphManager {
                 if desc.is_empty() {
                     desc = name.clone();
                 }
-                let is_default = default_dev_name.map_or(false, |d| d == name);
+                let is_default = default_dev_name.is_some_and(|d| d == name);
                 devices.push(AudioDevice {
                     id,
                     name,
@@ -1072,34 +1948,18 @@ impl GraphManager {
         devices
     }
 
-    fn get_sink_id_to_name_map() -> std::collections::HashMap<u32, String> {
-        let mut map = std::collections::HashMap::new();
-        if let Ok(output) = pactl_cmd().args(["list", "sinks", "short"]).output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 2 {
-                    if let Ok(id) = parts[0].trim().parse::<u32>() {
-                        map.insert(id, parts[1].trim().to_string());
-                    }
-                }
-            }
+    fn get_sink_id_to_name_map() -> HashMap<u32, String> {
+        let mut map = HashMap::new();
+        for node in Self::list_live_sinks() {
+            map.insert(node.id, node.name);
         }
         map
     }
 
-    fn get_source_id_to_name_map() -> std::collections::HashMap<u32, String> {
-        let mut map = std::collections::HashMap::new();
-        if let Ok(output) = pactl_cmd().args(["list", "sources", "short"]).output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 2 {
-                    if let Ok(id) = parts[0].trim().parse::<u32>() {
-                        map.insert(id, parts[1].trim().to_string());
-                    }
-                }
-            }
+    fn get_source_id_to_name_map() -> HashMap<u32, String> {
+        let mut map = HashMap::new();
+        for node in Self::list_live_sources() {
+            map.insert(node.id, node.name);
         }
         map
     }
@@ -1118,7 +1978,7 @@ impl GraphManager {
 
     pub(crate) fn parse_sink_inputs_text(
         text: &str,
-        sink_map: &std::collections::HashMap<u32, String>,
+        sink_map: &HashMap<u32, String>,
     ) -> Vec<ActiveStream> {
         let mut streams = Vec::new();
 
@@ -1139,11 +1999,10 @@ impl GraphManager {
                 if trimmed.starts_with("Sink: ") {
                     let s_str = trimmed.trim_start_matches("Sink: ").trim();
                     if let Ok(s_id) = s_str.parse::<u32>() {
-                        if let Some(name) = sink_map.get(&s_id) {
-                            sink_name = name.clone();
-                        } else {
-                            sink_name = s_str.to_string();
-                        }
+                        sink_name = sink_map
+                            .get(&s_id)
+                            .cloned()
+                            .unwrap_or_else(|| s_str.to_string());
                     } else {
                         sink_name = s_str.to_string();
                     }
@@ -1316,6 +2175,7 @@ impl GraphManager {
     /// Moves a specific playback stream to a VoiceGG target channel.
     pub fn route_stream(&self, stream_id: u32, target: ChannelId) -> Result<()> {
         let sink_name = target.pipewire_node_name();
+        validate_node_name(sink_name)?;
         let output = pactl_cmd()
             .args(["move-sink-input", &stream_id.to_string(), sink_name])
             .output()
@@ -1348,9 +2208,10 @@ impl GraphManager {
         Ok(())
     }
 
-    /// Sets the volume of a specific playback stream (sink-input) by ID (0 .. 150%).
+    /// Sets the volume of a specific playback stream (sink-input) by ID (clamped to 0 ..= 150%).
     pub fn set_stream_volume(&self, stream_id: u32, volume: u8) -> Result<()> {
-        let vol_str = format!("{volume}%");
+        let clamped = volume.min(150);
+        let vol_str = format!("{clamped}%");
         let output = pactl_cmd()
             .args(["set-sink-input-volume", &stream_id.to_string(), &vol_str])
             .output()
@@ -1367,42 +2228,89 @@ impl GraphManager {
 
     /// Sets the volume for all active streams matching the binary name, application name, or stream ID.
     pub fn set_app_volume_by_name(&self, binary: &str, volume: u8) -> Result<()> {
+        let clamped = volume.min(150);
         if let Ok(streams) = self.list_active_streams() {
             for stream in streams {
                 if stream.binary_name.eq_ignore_ascii_case(binary)
                     || stream.app_name.eq_ignore_ascii_case(binary)
                     || stream.id.to_string() == binary
                 {
-                    let _ = self.set_stream_volume(stream.id, volume);
+                    let _ = self.set_stream_volume(stream.id, clamped);
                 }
             }
         }
         Ok(())
     }
 
-    /// Sets the volume of a channel sink or source in PipeWire (0 .. 150%).
-    pub fn set_channel_volume(&self, channel: ChannelId, volume: u8) -> Result<()> {
-        let node_name = channel.pipewire_node_name();
-        let vol_str = format!("{volume}%");
-        let cmd = if channel == ChannelId::Mic {
-            "set-source-volume"
-        } else {
-            "set-sink-volume"
-        };
-        let _ = pactl_cmd().args([cmd, node_name, &vol_str]).output();
+    /// Sets the mute state of a specific playback stream (sink-input) by ID and tracks VoiceGG-applied mutes.
+    pub fn set_stream_mute(&mut self, stream_id: u32, muted: bool) -> Result<()> {
+        let mute_str = if muted { "1" } else { "0" };
+        let output = pactl_cmd()
+            .args(["set-sink-input-mute", &stream_id.to_string(), mute_str])
+            .output()
+            .map_err(|e| PwError::Generic(format!("Failed to set sink input mute: {e}")))?;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(PwError::Generic(format!(
+                "Failed to set mute on stream {stream_id}: {err}"
+            )));
+        }
+
+        if muted {
+            if !self.state.muted_sink_inputs.contains(&stream_id) {
+                self.state.muted_sink_inputs.push(stream_id);
+                self.save_state();
+            }
+        } else if self.state.muted_sink_inputs.contains(&stream_id) {
+            self.state.muted_sink_inputs.retain(|&id| id != stream_id);
+            self.save_state();
+        }
         Ok(())
     }
 
-    /// Sets the mute status of a channel sink or source in PipeWire.
+    /// Sets the mute state for all active streams matching the binary name, application name, or stream ID.
+    pub fn set_app_mute_by_name(&mut self, binary: &str, muted: bool) -> Result<()> {
+        if let Ok(streams) = self.list_active_streams() {
+            for stream in streams {
+                if stream.binary_name.eq_ignore_ascii_case(binary)
+                    || stream.app_name.eq_ignore_ascii_case(binary)
+                    || stream.id.to_string() == binary
+                {
+                    let _ = self.set_stream_mute(stream.id, muted);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Single-Stage Volume Law:
+    /// Only scales `voicegg_sink_master` in PipeWire (`0..=150%`).
+    /// `Game`, `Chat`, `Media`, `Aux`, and `Mic` stay pinned at unity `100%` in PipeWire and are
+    /// scaled cleanly once inside `DspEngine` to eliminate double-attenuation distortion.
+    pub fn set_channel_volume(&self, channel: ChannelId, volume: u8) -> Result<()> {
+        if channel != ChannelId::Master {
+            return Ok(());
+        }
+        let clamped = volume.min(150);
+        let vol_str = format!("{clamped}%");
+        let _ = pactl_cmd()
+            .args(["set-sink-volume", "voicegg_sink_master", &vol_str])
+            .output();
+        Ok(())
+    }
+
+    /// Single-Stage Mute Law:
+    /// Only toggles PipeWire sink mute on `voicegg_sink_master`.
+    /// `Game`, `Chat`, `Media`, `Aux`, and `Mic` are muted instantly with zero clicks inside `DspEngine`.
     pub fn set_channel_mute(&self, channel: ChannelId, muted: bool) -> Result<()> {
-        let node_name = channel.pipewire_node_name();
+        if channel != ChannelId::Master {
+            return Ok(());
+        }
         let mute_str = if muted { "1" } else { "0" };
-        let cmd = if channel == ChannelId::Mic {
-            "set-source-mute"
-        } else {
-            "set-sink-mute"
-        };
-        let _ = pactl_cmd().args([cmd, node_name, mute_str]).output();
+        let _ = pactl_cmd()
+            .args(["set-sink-mute", "voicegg_sink_master", mute_str])
+            .output();
         Ok(())
     }
 
@@ -1418,17 +2326,15 @@ impl GraphManager {
             sink_name.to_string()
         };
 
-        if target.is_empty() || target.starts_with("voicegg_") || target.ends_with(".monitor") {
+        if !is_valid_physical_sink(&target) {
             return Err(PwError::Generic(format!(
                 "Invalid target output sink: '{target}'"
             )));
         }
 
-        // Strict hardware validation: verify target exists in list_devices()
-        let devices = self.list_devices().unwrap_or_default();
-        let exists = devices
-            .iter()
-            .any(|d| d.device_type == DeviceType::Sink && d.name == target);
+        // Strict hardware validation: verify target exists in live connected sinks
+        let live_sinks = Self::list_live_sinks();
+        let exists = live_sinks.iter().any(|n| n.name == target);
         if !exists {
             tracing::warn!(
                 "Target output sink '{}' not found in connected devices; keeping active device",
@@ -1441,15 +2347,14 @@ impl GraphManager {
 
         if let Some(ref current) = self.active_hardware_sink {
             if current == &target && self.state.master_output_module.is_some() {
+                self.dsp_engine
+                    .set_mic_monitor_sink(self.active_hardware_sink.clone());
                 return Ok(());
             }
         }
 
         if let Some(mod_id) = self.state.master_output_module.take() {
-            let _ = pactl_cmd()
-                .args(["unload-module", &mod_id.to_string()])
-                .output();
-            self.state.loaded_modules.retain(|&id| id != mod_id);
+            self.unload_module_tracked(mod_id);
         }
 
         tracing::info!("Switching VoiceGG Master output to '{}'", target);
@@ -1463,11 +2368,9 @@ impl GraphManager {
         self.state.active_hardware_sink = Some(target);
         self.save_state();
 
-        // Re-route mic sidetone loopback automatically if mic monitor is currently active
-        if self.state.mic_monitor_module.is_some() {
-            let vol = self.mic_monitor_volume;
-            let _ = self.set_mic_monitor(true, vol);
-        }
+        // Immediately rebind in-engine sidetone & Mic Test playback sink to new headphones
+        self.dsp_engine
+            .set_mic_monitor_sink(self.active_hardware_sink.clone());
 
         Ok(())
     }
@@ -1484,21 +2387,15 @@ impl GraphManager {
             source_name.to_string()
         };
 
-        if target.is_empty()
-            || target.ends_with(".monitor")
-            || target.starts_with("alsa_output")
-            || target.starts_with("voicegg_")
-        {
+        if !is_valid_physical_source(&target) {
             return Err(PwError::Generic(format!(
                 "Cannot use '{target}' as microphone source: feedback safety protection."
             )));
         }
 
-        // Strict hardware validation: verify target exists in list_devices()
-        let devices = self.list_devices().unwrap_or_default();
-        let exists = devices
-            .iter()
-            .any(|d| d.device_type == DeviceType::Source && d.name == target);
+        // Strict hardware validation: verify target exists in live connected sources
+        let live_sources = Self::list_live_sources();
+        let exists = live_sources.iter().any(|n| n.name == target);
         if !exists {
             tracing::warn!(
                 "Target microphone source '{}' not found in connected devices; keeping active source",
@@ -1518,12 +2415,17 @@ impl GraphManager {
         Ok(())
     }
 
-    /// Enables or disables real-time microphone sidetone monitoring with feedback protection.
-    /// When already enabled and volume changes, dynamically adjusts volume on the existing sink-input
-    /// via `pactl set-sink-input-volume` to prevent clicks, pops, and audio dropouts.
+    /// Enables or disables real-time microphone sidetone monitoring via the in-process `DspEngine`
+    /// with strict feedback protection (no `module-loopback` storms).
     pub fn set_mic_monitor(&mut self, enabled: bool, volume: u8) -> Result<()> {
         let clamped_vol = volume.min(100);
         self.mic_monitor_volume = clamped_vol;
+
+        // Clean up any legacy loopback monitor module if somehow still present
+        if let Some(old_id) = self.state.mic_monitor_module.take() {
+            self.unload_module_tracked(old_id);
+            self.save_state();
+        }
 
         if enabled {
             let output_sink = match self
@@ -1539,27 +2441,31 @@ impl GraphManager {
                 }
             };
 
+            validate_node_name(&output_sink)?;
+
             // Feedback guard: physical output sink cannot match physical input mic
-            if let Some(ref input_mic) = self
+            if let Some(input_mic) = self
                 .active_hardware_source
                 .as_ref()
                 .or(self.state.original_default_source.as_ref())
             {
-                if &output_sink == *input_mic {
+                if &output_sink == input_mic {
                     return Err(PwError::Generic(
                         "Feedback guard: cannot route microphone monitor to input source".into(),
                     ));
                 }
             }
 
-            if output_sink.starts_with("voicegg_") {
+            if output_sink.starts_with("voicegg_")
+                || output_sink.contains("voicegg_")
+                || output_sink.ends_with(".monitor")
+            {
                 return Err(PwError::Generic(
                     "Feedback guard: cannot monitor microphone into a VoiceGG virtual channel"
                         .into(),
                 ));
             }
 
-            // Cycle detector checks would_cycle("voicegg_source_mic", &output_sink)
             if self
                 .cycle_detector
                 .would_cycle("voicegg_source_mic", &output_sink)
@@ -1569,81 +2475,13 @@ impl GraphManager {
                 )));
             }
 
-            // If mic monitor loopback is already active, adjust volume dynamically on sink-input!
-            if let Some(mod_id) = self.state.mic_monitor_module {
-                if let Some(input_id) =
-                    Self::find_loopback_sink_input_id(mod_id, "voicegg_loopback_mic_monitor")
-                {
-                    let vol_str = format!("{clamped_vol}%");
-                    let res = pactl_cmd()
-                        .args(["set-sink-input-volume", &input_id.to_string(), &vol_str])
-                        .output();
-                    if let Ok(out) = res {
-                        if out.status.success() {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-
-            // If not already active or if dynamic volume update failed, reload loopback
-            if let Some(old_id) = self.state.mic_monitor_module.take() {
-                let _ = pactl_cmd().args(["unload-module", &old_id.to_string()]).output();
-                self.state.loaded_modules.retain(|&id| id != old_id);
-            }
-
-            let mod_id = self.load_loopback(
-                "voicegg_source_mic",
-                &output_sink,
-                "voicegg_loopback_mic_monitor",
-            )?;
-
-            // Set initial volume on the newly created sink-input
-            if let Some(input_id) =
-                Self::find_loopback_sink_input_id(mod_id, "voicegg_loopback_mic_monitor")
-            {
-                let vol_str = format!("{clamped_vol}%");
-                let _ = pactl_cmd()
-                    .args(["set-sink-input-volume", &input_id.to_string(), &vol_str])
-                    .output();
-            }
-
-            self.state.mic_monitor_module = Some(mod_id);
-            self.save_state();
+            self.dsp_engine.set_mic_monitor_sink(Some(output_sink));
+            self.dsp_engine.set_mic_monitor(true, clamped_vol);
             Ok(())
         } else {
-            if let Some(old_id) = self.state.mic_monitor_module.take() {
-                let _ = pactl_cmd().args(["unload-module", &old_id.to_string()]).output();
-                self.state.loaded_modules.retain(|&id| id != old_id);
-            }
-            self.save_state();
+            self.dsp_engine.set_mic_monitor(false, clamped_vol);
             Ok(())
         }
-    }
-
-    /// Finds the sink input ID corresponding to a loaded loopback module ID or node name.
-    fn find_loopback_sink_input_id(module_id: u32, node_name: &str) -> Option<u32> {
-        let output = pactl_cmd().args(["list", "sink-inputs"]).output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mod_marker = format!("Owner Module: {module_id}");
-        let node_marker = format!("node.name = \"{node_name}\"");
-
-        for block in text.split("Sink Input #") {
-            if block.trim().is_empty() {
-                continue;
-            }
-            if block.contains(&mod_marker) || block.contains(&node_marker) {
-                if let Some(first_line) = block.lines().next() {
-                    if let Ok(id) = first_line.trim().parse::<u32>() {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// Dynamically enables or disables streamer mode.
@@ -1663,12 +2501,14 @@ impl GraphManager {
                     "VoiceGG Stream Mix",
                 )?;
                 self.state.stream_mix_module = Some(mod_id);
+                let _ = pactl_cmd()
+                    .args(["set-sink-volume", "voicegg_stream_mix_sink", "100%"])
+                    .output();
                 self.save_state();
             }
         } else {
             if let Some(mod_id) = self.state.stream_mix_module.take() {
-                let _ = pactl_cmd().args(["unload-module", &mod_id.to_string()]).output();
-                self.state.loaded_modules.retain(|&id| id != mod_id);
+                self.unload_module_tracked(mod_id);
             }
             if let Ok(output) = pactl_cmd().args(["list", "modules", "short"]).output() {
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -1676,8 +2516,7 @@ impl GraphManager {
                     if line.contains("voicegg_stream_mix") {
                         if let Some(id_str) = line.split('\t').next() {
                             if let Ok(id) = id_str.trim().parse::<u32>() {
-                                let _ = pactl_cmd().args(["unload-module", &id.to_string()]).output();
-                                self.state.loaded_modules.retain(|&m_id| m_id != id);
+                                self.unload_module_tracked(id);
                             }
                         }
                     }
@@ -1695,16 +2534,11 @@ impl GraphManager {
         self.capabilities
     }
 
-    /// Samples peak and RMS meter levels (in dBFS) across channels in O(1) memory
-    /// directly from `DspEngine` with zero subprocess calls.
+    /// Samples full real-time channel meters (peak, RMS, gate state, compressor GR, AI LSNR)
+    /// across all VoiceGG channels directly from `DspEngine` in O(1) memory with zero subprocesses.
     #[must_use]
-    pub fn sample_meters(&self) -> std::collections::HashMap<ChannelId, (f32, f32)> {
-        let mut meters = std::collections::HashMap::new();
-
-        let engine_meters = self.dsp_engine.sample_meters();
-        for (ch, meter) in engine_meters {
-            meters.insert(ch, (meter.peak_dbfs, meter.rms_dbfs));
-        }
+    pub fn sample_channel_meters(&self) -> HashMap<ChannelId, ChannelMeter> {
+        let mut meters = self.dsp_engine.sample_meters();
 
         for channel in [
             ChannelId::Master,
@@ -1715,10 +2549,20 @@ impl GraphManager {
             ChannelId::Mic,
             ChannelId::StreamMix,
         ] {
-            meters.entry(channel).or_insert((-100.0, -100.0));
+            meters.entry(channel).or_default();
         }
 
         meters
+    }
+
+    /// Samples peak and RMS meter levels (in dBFS) across channels in O(1) memory
+    /// directly from `DspEngine` with zero subprocess calls.
+    #[must_use]
+    pub fn sample_meters(&self) -> HashMap<ChannelId, (f32, f32)> {
+        self.sample_channel_meters()
+            .into_iter()
+            .map(|(ch, m)| (ch, (m.peak_dbfs, m.rms_dbfs)))
+            .collect()
     }
 
     /// Re-applies an audio preset to a channel's filter chain runner and DSP engine.
@@ -1749,7 +2593,7 @@ impl GraphManager {
 
 impl Drop for GraphManager {
     fn drop(&mut self) {
-        if self.initialized && !self.state.loaded_modules.is_empty() {
+        if self.initialized && !self.torn_down && !self.state.loaded_modules.is_empty() {
             let _ = self.teardown_virtual_devices();
         }
     }
@@ -1762,12 +2606,11 @@ mod tests {
     #[test]
     fn test_cycle_detector_direct_loop() {
         let detector = GraphCycleDetector::new();
-        // Self-loop
         assert!(detector.would_cycle("nodeA", "nodeA"));
     }
 
     #[test]
-    fn test_cycle_detector_multi_hop_loop() {
+    fn test_cycle_detector_multi_hop_loop_and_edge_removal() {
         let mut detector = GraphCycleDetector::new();
         detector.add_edge("A".to_string(), "B".to_string());
         detector.add_edge("B".to_string(), "C".to_string());
@@ -1784,24 +2627,136 @@ mod tests {
 
         // D -> A would cycle (A -> D -> A)
         assert!(detector.would_cycle("D", "A"));
+
+        // Removing A -> D breaks that potential cycle cleanly
+        detector.remove_edge("A", "D");
+        assert!(!detector.would_cycle("D", "A"));
+        // Removing B -> C allows C -> A
+        detector.remove_edge("B", "C");
+        assert!(!detector.would_cycle("C", "A"));
     }
 
     #[test]
-    fn test_capabilities_and_meters() {
+    fn test_select_physical_sink_verifies_live_and_prioritizes_state() {
+        let live = vec![
+            LiveNode {
+                id: 10,
+                name: "voicegg_sink_game".to_string(),
+                state: "RUNNING".to_string(),
+            },
+            LiveNode {
+                id: 11,
+                name: "alsa_output.pci-0000_01_00.1.hdmi-stereo".to_string(),
+                state: "SUSPENDED".to_string(),
+            },
+            LiveNode {
+                id: 12,
+                name: "alsa_output.usb-Generic_DAC-00.analog-stereo".to_string(),
+                state: "IDLE".to_string(),
+            },
+            LiveNode {
+                id: 13,
+                name: "alsa_output.pci-0000_00_1f.3.analog-stereo".to_string(),
+                state: "RUNNING".to_string(),
+            },
+        ];
+
+        // Disconnected Bluetooth candidate must NOT be chosen even if preferred
+        let offline_bt = ["bluez_output.AA_BB_CC_DD_EE_FF.1"];
+        assert_eq!(
+            select_physical_sink(&live, &offline_bt).as_deref(),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo")
+        );
+
+        // Connected preferred USB DAC must be honored
+        let online_dac = ["alsa_output.usb-Generic_DAC-00.analog-stereo"];
+        assert_eq!(
+            select_physical_sink(&live, &online_dac).as_deref(),
+            Some("alsa_output.usb-Generic_DAC-00.analog-stereo")
+        );
+
+        // VoiceGG sink candidate must be ignored
+        let voicegg_cand = ["voicegg_sink_game"];
+        assert_eq!(
+            select_physical_sink(&live, &voicegg_cand).as_deref(),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo")
+        );
+    }
+
+    #[test]
+    fn test_select_physical_sink_fallback_order_running_idle_suspended_other() {
+        let live = vec![
+            LiveNode {
+                id: 1,
+                name: "other_virtual_sink".to_string(),
+                state: "RUNNING".to_string(),
+            },
+            LiveNode {
+                id: 2,
+                name: "alsa_output.pci-0000_00_1f.3.analog-stereo".to_string(),
+                state: "SUSPENDED".to_string(),
+            },
+            LiveNode {
+                id: 3,
+                name: "bluez_output.00_11_22_33_44_55.1".to_string(),
+                state: "IDLE".to_string(),
+            },
+        ];
+        // IDLE bluez_output beats SUSPENDED alsa_output and RUNNING non-hw virtual sink
+        assert_eq!(
+            select_physical_sink(&live, &[]).as_deref(),
+            Some("bluez_output.00_11_22_33_44_55.1")
+        );
+    }
+
+    #[test]
+    fn test_write_file_atomic_skips_unchanged_and_blocks_symlinks() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "voicegg_atomic_test_{}_{}",
+            std::process::id(),
+            ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let target = temp_dir.join("state.json");
+        write_file_atomic(&target, "{\"ok\":true}\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"ok\":true}\n");
+
+        // Writing identical content succeeds cleanly
+        write_file_atomic(&target, "{\"ok\":true}\n").unwrap();
+
+        // Symlink target must be rejected
+        let link_path = temp_dir.join("link.json");
+        std::os::unix::fs::symlink(&target, &link_path).unwrap();
+        assert!(write_file_atomic(&link_path, "evil").is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_capabilities_and_full_channel_meters() {
         let gm = GraphManager::new();
         let caps = gm.get_capabilities();
+        assert!(caps.rnnoise);
+        assert!(caps.gate);
+        assert!(caps.compressor);
         assert!(caps.biquad_eq);
 
+        let full_meters = gm.sample_channel_meters();
+        assert!(full_meters.contains_key(&ChannelId::Master));
+        assert!(full_meters.contains_key(&ChannelId::Mic));
+        let mic = full_meters.get(&ChannelId::Mic).copied().unwrap();
+        assert!(mic.peak_dbfs <= 0.0);
+        assert!(mic.rms_dbfs <= 0.0);
+
         let meters = gm.sample_meters();
-        assert!(meters.contains_key(&ChannelId::Master));
-        assert!(meters.contains_key(&ChannelId::Mic));
         let (peak, rms) = meters.get(&ChannelId::Mic).copied().unwrap();
         assert!(peak <= 0.0);
         assert!(rms <= 0.0);
     }
 
     #[test]
-    fn test_mic_monitor_safety_checks() {
+    fn test_mic_monitor_safety_checks_and_in_engine_delegation() {
         let mut gm = GraphManager::new();
         // Without physical sink configured, enabling mic monitor must return an error
         assert!(gm.set_mic_monitor(true, 50).is_err());
@@ -1815,6 +2770,17 @@ mod tests {
         let res = gm.set_mic_monitor(true, 50);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("Feedback guard"));
+
+        // Valid physical sink delegates cleanly to DspEngine without spawning module-loopback
+        gm.state.original_default_sink =
+            Some("alsa_output.usb-Generic_DAC-00.analog-stereo".to_string());
+        gm.state.original_default_source =
+            Some("alsa_input.usb-Generic_Mic-00.analog-stereo".to_string());
+        assert!(gm.set_mic_monitor(true, 65).is_ok());
+        assert_eq!(gm.dsp_engine.get_mic_monitor_state(), (true, 65));
+        assert!(gm.state.mic_monitor_module.is_none());
+        assert!(gm.set_mic_monitor(false, 65).is_ok());
+        assert_eq!(gm.dsp_engine.get_mic_monitor_state(), (false, 65));
     }
 
     #[test]
@@ -1840,7 +2806,7 @@ Sink Input #44
 	application.name = "Spotify"
 	application.process.binary = "spotify"
 "#;
-        let mut map = std::collections::HashMap::new();
+        let mut map = HashMap::new();
         map.insert(10, "voicegg_sink_chat".to_string());
         map.insert(11, "voicegg_sink_media".to_string());
         map.insert(12, "voicegg_sink_game".to_string());
@@ -1872,8 +2838,8 @@ Sink #0
 
 Sink #15
 	State: RUNNING
-	Name: alsa_output.usb-fifine_Microphone-00.analog-stereo
-	Description: Fifine USB Headset
+	Name: alsa_output.usb-Generic_DAC-00.analog-stereo
+	Description: USB Audio DAC
 	Driver: PipeWire
 
 Sink #22
@@ -1891,7 +2857,7 @@ Sink #35
         let devices = GraphManager::parse_pactl_devices(
             sample,
             DeviceType::Sink,
-            Some("alsa_output.usb-fifine_Microphone-00.analog-stereo"),
+            Some("alsa_output.usb-Generic_DAC-00.analog-stereo"),
         );
 
         assert_eq!(devices.len(), 3); // voicegg_sink_game must be filtered out!
@@ -1904,9 +2870,9 @@ Sink #35
 
         let dev1 = &devices[1];
         assert_eq!(dev1.id, 15);
-        assert_eq!(dev1.name, "alsa_output.usb-fifine_Microphone-00.analog-stereo");
-        assert_eq!(dev1.description, "Fifine USB Headset");
-        assert!(dev1.is_default); // Matches default device name!
+        assert_eq!(dev1.name, "alsa_output.usb-Generic_DAC-00.analog-stereo");
+        assert_eq!(dev1.description, "USB Audio DAC");
+        assert!(dev1.is_default);
 
         let dev2 = &devices[2];
         assert_eq!(dev2.id, 35);
@@ -1927,7 +2893,7 @@ default.configured.audio.sink.0=voicegg_sink_game
 default.configured.audio.sink.1=alsa_output.pci-0000_00_1f.3.analog-stereo
 default.configured.audio.source=voicegg_source_mic
 default.configured.audio.source.0=voicegg_source_mic
-default.configured.audio.source.1=alsa_input.usb-fifine-00.analog-stereo
+default.configured.audio.source.1=alsa_input.usb-Generic_Mic-00.analog-stereo
 "#;
         let dn_path = temp_dir.join("default-nodes");
         fs::write(&dn_path, default_nodes).unwrap();
@@ -1947,13 +2913,15 @@ Output/Audio:application.name:Discord={"channelVolumes":[0.8, 0.8], "target":"al
         GraphManager::scrub_wireplumber_in_dir(
             &temp_dir,
             Some("alsa_output.pci-0000_00_1f.3.analog-stereo"),
-            Some("alsa_input.usb-fifine-00.analog-stereo"),
+            Some("alsa_input.usb-Generic_Mic-00.analog-stereo"),
         );
 
         // Verify default-nodes
         let scrubbed_dn = fs::read_to_string(&dn_path).unwrap();
-        assert!(scrubbed_dn.contains("default.configured.audio.sink=alsa_output.pci-0000_00_1f.3.analog-stereo"));
-        assert!(scrubbed_dn.contains("default.configured.audio.source=alsa_input.usb-fifine-00.analog-stereo"));
+        assert!(scrubbed_dn
+            .contains("default.configured.audio.sink=alsa_output.pci-0000_00_1f.3.analog-stereo"));
+        assert!(scrubbed_dn
+            .contains("default.configured.audio.source=alsa_input.usb-Generic_Mic-00.analog-stereo"));
         assert!(!scrubbed_dn.contains("voicegg_sink_game"));
         assert!(!scrubbed_dn.contains("voicegg_source_mic"));
 
@@ -1996,9 +2964,14 @@ Output/Audio:application.name:Discord={"channelVolumes":[0.8, 0.8], "target":"al
         // Target ending with .monitor must be rejected
         assert!(gm.set_output_sink("alsa_output.pci.monitor").is_err());
         assert!(gm.set_input_source("alsa_input.pci.monitor").is_err());
+        // Injection payloads must be rejected
+        assert!(gm.set_output_sink("--flag-inject").is_err());
+        assert!(gm.set_output_sink("sink; rm -rf /").is_err());
         // Non-existent target must be rejected
         assert!(gm.set_output_sink("non_existent_unplugged_dac_12345").is_err());
-        assert!(gm.set_input_source("non_existent_unplugged_mic_12345").is_err());
+        assert!(gm
+            .set_input_source("non_existent_unplugged_mic_12345")
+            .is_err());
     }
 
     #[test]

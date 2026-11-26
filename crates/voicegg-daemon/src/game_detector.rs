@@ -107,7 +107,7 @@ impl GameDetector {
 
                 // Proton/Wine match inside command line args:
                 // Check if any arg (split by \0 or whitespace) has an exact file component matching exe
-                let cmdline_match = cmdline.split(|c| c == '\0' || c == ' ').any(|arg| {
+                let cmdline_match = cmdline.split(['\0', ' ']).any(|arg| {
                     let trimmed = arg.trim();
                     if trimmed.is_empty() {
                         return false;
@@ -119,6 +119,9 @@ impl GameDetector {
                 });
 
                 if comm_match || base_match || cmdline_match {
+                    if lower_exe == "hl2_linux" && !Self::hl2_linux_matches_game(id, cmdline) {
+                        continue;
+                    }
                     return Some(DetectedGame {
                         id: id.clone(),
                         name: game.name.clone(),
@@ -133,6 +136,32 @@ impl GameDetector {
             }
         }
         None
+    }
+
+    /// Disambiguates Source engine `hl2_linux` processes shared across Team Fortress 2,
+    /// Left 4 Dead 2, and other Source mods using `-game <mod>` and install path segments.
+    fn hl2_linux_matches_game(game_id: &str, cmdline: &str) -> bool {
+        let lower_cmd = cmdline.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower_cmd
+            .split(|c: char| c == '\0' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let game_arg = tokens
+            .windows(2)
+            .find_map(|w| if w[0] == "-game" { Some(w[1]) } else { None });
+
+        let is_tf2 = lower_cmd.contains("team fortress 2") || game_arg == Some("tf");
+        let is_l4d2 = lower_cmd.contains("left 4 dead 2")
+            || lower_cmd.contains("left4dead2")
+            || game_arg == Some("left4dead2");
+        let is_other_mod = game_arg.is_some() && !is_tf2 && !is_l4d2;
+
+        match game_id {
+            "l4d2" => is_l4d2,
+            "tf2" => is_tf2 || (!is_l4d2 && !is_other_mod),
+            _ => true,
+        }
     }
 
     /// Scans `/proc` deterministically for processes belonging strictly to the current user's UID.
@@ -402,12 +431,37 @@ mod tests {
     fn test_no_match_for_ide_or_hash_containing_cod() {
         let detector = GameDetector::new();
         let matched = detector.match_executable(
-            "antigravity",
-            "/opt/antigravity/antigravity --enable-crash-reporter=0a46ae67-280f-4ca8-a13f-8c5f6fb --lang=en-US",
+            "my-editor",
+            "/opt/my-editor/my-editor --session=00000000-0000-0000-0000-000000000000 --lang=en-US",
         );
         assert!(matched.is_none());
 
         let matched_vscode = detector.match_executable("code", "/usr/share/code/code");
         assert!(matched_vscode.is_none());
+    }
+
+    #[test]
+    fn test_hl2_linux_disambiguates_tf2_and_l4d2() {
+        let detector = GameDetector::new();
+
+        let tf2 = detector.match_executable(
+            "hl2_linux",
+            "/home/user/.steam/steamapps/common/Team Fortress 2/hl2_linux\0-game\0tf",
+        );
+        assert!(tf2.is_some());
+        assert_eq!(tf2.unwrap().id, "tf2");
+
+        let l4d2 = detector.match_executable(
+            "hl2_linux",
+            "/home/user/.steam/steamapps/common/Left 4 Dead 2/hl2_linux\0-game\0left4dead2",
+        );
+        assert!(l4d2.is_some());
+        assert_eq!(l4d2.unwrap().id, "l4d2");
+
+        let other_source = detector.match_executable(
+            "hl2_linux",
+            "/home/user/.steam/steamapps/common/Half-Life 2/hl2_linux\0-game\0hl2",
+        );
+        assert!(other_source.is_none());
     }
 }
