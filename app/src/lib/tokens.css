@@ -1,63 +1,71 @@
 /**
- * VoiceGG 3.0 Design Tokens
- * 3-Tier Architecture: Primitives -> Semantic -> Components
- * Theme: Authentic SteelSeries GG Sonar Dark Matte Studio with Thmanyah Typography
+ * VoiceGG 2.0 Matte-Slate Studio Design Tokens
+ * Authentic SteelSeries GG Sonar Dark Matte Studio Palette
+ * Zero neon glows, zero backdrop-blur tax, WCAG AA >= 4.5:1 contrast, full RTL support.
  */
 
 :root {
   /* ==========================================================================
-     Tier 1: Primitives
+     Core Matte-Slate Palette
      ========================================================================== */
+  --bg-app: #111317;
+  --bg-panel: #181B21;
+  --bg-well: #20242D;
+  --bg-elevated: #262B36;
 
-  /* Neutrals: Authentic SteelSeries GG Sonar Dark Matte Studio */
-  --color-neutral-950: #08090C;
-  --color-neutral-900: #0C0E12; /* Main app background */
-  --color-neutral-850: #12151B; /* Channel strip / panel surface */
-  --color-neutral-800: #171B22; /* Card / control well surface */
-  --color-neutral-750: #1E232D; /* Input / button / chip surface */
-  --color-neutral-700: #262C38; /* Hover surface */
-  --color-neutral-600: #333B4B; /* Active borders / high contrast */
-  --color-neutral-500: #64748B; /* Slate 500: Muted text / labels */
-  --color-neutral-400: #94A3B8; /* Slate 400: Secondary text / icons */
-  --color-neutral-300: #CBD5E1; /* Slate 300: Subtle text */
-  --color-neutral-200: #E2E8F0; /* Slate 200: Flat tactile fader thumbs */
-  --color-neutral-100: #F1F5F9; /* Slate 100: Bright headers */
-  --color-neutral-50:  #F8FAFC; /* Slate 50: Primary foreground */
+  --border-subtle: #272B35;
+  --border-strong: #363C4A;
 
-  /* Borders: Crisp 1px definition */
-  --color-border-subtle: #1C2029;
-  --color-border-default: #232834;
-  --color-border-bright: #2F3646;
-  --color-border-focus: #3B4458;
+  --text-primary: #F3F4F6;
+  --text-secondary: #9CA3AF;
+  --text-muted: #7C8594;
 
-  /* Typography */
-  --font-sans: 'thmanyah sans', 'IBM Plex Sans Arabic', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', monospace;
-  --tabular-nums: tabular-nums;
-
-  /* Brand Accent: Authentic SteelSeries Sonar Orange */
+  /* Brand & Status Accents (Orange strictly reserved for brand, Mic, and global focus) */
   --color-accent-brand: #FF5200;
   --color-accent-brand-hover: #FF661A;
-  --color-accent-brand-subtle: rgba(255, 82, 0, 0.12);
-  --color-accent-brand-border: rgba(255, 82, 0, 0.4);
+  --color-accent-brand-subtle: rgba(255, 82, 0, 0.14);
+  --color-accent-brand-border: rgba(255, 82, 0, 0.45);
 
-  /* Status Accents */
   --color-accent-danger: #EF4444;
-  --color-accent-danger-subtle: rgba(239, 68, 68, 0.12);
-  --color-accent-warning: #F59E0B;
-  --color-accent-warning-subtle: rgba(245, 158, 11, 0.12);
-  --color-accent-success: #00E599;
-  --color-accent-success-subtle: rgba(0, 229, 153, 0.12);
-  --color-accent-info: #00B4D8;
-  --color-accent-info-subtle: rgba(0, 180, 216, 0.12);
+  --color-accent-danger-hover: #DC2626;
+  --color-accent-danger-subtle: rgba(239, 68, 68, 0.14);
 
-  /* Channel Accents (Authentic SteelSeries GG Sonar Spec) */
-  --color-channel-master: #F8FAFC;
+  --color-accent-warning: #F59E0B;
+  --color-accent-warning-subtle: rgba(245, 158, 11, 0.14);
+
+  --color-accent-success: #00E599;
+  --color-accent-success-subtle: rgba(0, 229, 153, 0.14);
+
+  --color-accent-info: #00B4D8;
+  --color-accent-info-subtle: rgba(0, 180, 216, 0.14);
+
+  /* Channel Accents */
+  --color-channel-master: #E5E7EB;
   --color-channel-game: #00E599;
   --color-channel-chat: #00B4D8;
   --color-channel-media: #3B82F6;
-  --color-channel-aux: #64748B;
+  --color-channel-aux: #94A3B8;
   --color-channel-mic: #FF5200;
+
+  /* Semantic Aliases */
+  --color-bg-app: var(--bg-app);
+  --color-surface-1: var(--bg-panel);
+  --color-surface-2: var(--bg-well);
+  --color-surface-3: var(--bg-elevated);
+  --color-surface-hover: #2C3240;
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-default: var(--border-subtle);
+  --color-border-bright: var(--border-strong);
+
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+
+  /* Typography */
+  --font-sans: 'Inter', 'IBM Plex Sans Arabic', 'Noto Sans Arabic', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --tabular-nums: tabular-nums;
 
   /* Radii: Crisp geometric corners */
   --radius-xs: 3px;
@@ -65,66 +73,72 @@
   --radius-md: 6px;
   --radius-lg: 8px;
 
-  /* Elevation: Clean 1px structural depth without neon slop */
+  /* Elevation: Flat matte shadows (zero neon glows) */
   --shadow-depth-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-depth-md: 0 2px 8px rgba(0, 0, 0, 0.45);
-  --shadow-depth-lg: 0 6px 20px rgba(0, 0, 0, 0.6);
+  --shadow-depth-md: 0 4px 12px rgba(0, 0, 0, 0.45);
+  --shadow-depth-lg: 0 10px 28px rgba(0, 0, 0, 0.6);
 
   /* Motion */
-  --transition-fast: 120ms ease-out;
+  --transition-fast: 110ms ease-out;
   --transition-base: 150ms ease-out;
-  --transition-slow: 180ms ease-out;
 
-  /* Focus & Accessibility */
+  /* Focus Ring */
   --focus-ring-color: var(--color-accent-brand);
   --focus-ring-offset: 2px;
-
-
-  /* ==========================================================================
-     Tier 2: Semantic Tokens
-     ========================================================================== */
-
-  --color-bg-app: var(--color-neutral-900);
-  --color-surface-1: var(--color-neutral-850);
-  --color-surface-2: var(--color-neutral-800);
-  --color-surface-3: var(--color-neutral-750);
-  --color-surface-hover: var(--color-neutral-700);
-
-  --color-text-primary: var(--color-neutral-50);
-  --color-text-secondary: var(--color-neutral-400);
-  --color-text-muted: var(--color-neutral-500);
-
-  /* Interactive Targets (WCAG 2.1 AAA target size) */
-  --hit-target-min: 44px;
-
-
-  /* ==========================================================================
-     Tier 3: Component Tokens (Defaults)
-     ========================================================================== */
-
-  --fader-thumb-bg: var(--color-neutral-200);
-  --fader-thumb-border: #171B22;
-  --fader-thumb-indicator: var(--color-accent-brand);
-  --meter-bar-width: 6px;
 }
 
 /* ==========================================================================
-   Global Base & Focus Rings
+   RTL Arabic Typography & Shaping Protection
    ========================================================================== */
-
-:focus-visible {
-  outline: 2px solid var(--color-accent-brand) !important;
-  outline-offset: var(--focus-ring-offset) !important;
+[dir="rtl"] {
+  --font-sans: 'IBM Plex Sans Arabic', 'Noto Sans Arabic', 'Inter', system-ui, sans-serif;
 }
 
-/* Tabular numbers utility */
+[dir="rtl"] * {
+  letter-spacing: 0 !important;
+}
+
+/* ==========================================================================
+   Global Base, Focus & Utilities
+   ========================================================================== */
+:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+}
+
 .tabular-nums,
 [data-tabular] {
   font-family: var(--font-mono);
-  font-variant-numeric: var(--tabular-nums);
+  font-variant-numeric: tabular-nums;
 }
 
-/* Reduced Motion Override */
+.numeric-ltr {
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean dark matte scrollbars for WebKitGTK */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #4B5366;
+}
+
+/* Reduced Motion Accessibility */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

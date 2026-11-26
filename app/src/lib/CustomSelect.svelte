@@ -9,19 +9,26 @@
 
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
+  import { t } from './i18n';
 
   export let value: string = '';
   export let options: SelectOption[] = [];
-  export let placeholder: string = 'Select...';
+  export let placeholder: string = '';
   export let disabled: boolean = false;
   export let size: 'sm' | 'md' = 'md';
+  export let accentColor: string = 'var(--color-accent-brand, #FF5200)';
+  export let ariaLabel: string = '';
+  export let dropdownAlign: 'start' | 'end' = 'start';
+  export let dropdownMinWidth: string = '';
   export let onChange: ((val: string) => void) | undefined = undefined;
 
   let isOpen = false;
   let containerEl: HTMLElement | null = null;
+  let triggerEl: HTMLButtonElement | null = null;
   let focusedIndex = -1;
 
   $: selectedOption = options.find((o) => o.value === value);
+  $: resolvedPlaceholder = placeholder || $t('common.select_placeholder');
 
   function toggleOpen() {
     if (disabled) return;
@@ -36,16 +43,20 @@
     if (disabled) return;
     value = opt.value;
     isOpen = false;
-    if (onChange) {
-      onChange(opt.value);
-    }
+    onChange?.(opt.value);
+    triggerEl?.focus();
   }
 
   function handleKeyDown(event: KeyboardEvent) {
     if (disabled) return;
 
     if (!isOpen) {
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Enter' || event.key === ' ') {
+      if (
+        event.key === 'ArrowDown' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'Enter' ||
+        event.key === ' '
+      ) {
         event.preventDefault();
         isOpen = true;
         focusedIndex = options.findIndex((o) => o.value === value);
@@ -54,10 +65,20 @@
       return;
     }
 
-    if (event.key === 'Escape' || event.key === 'Tab') {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      isOpen = false;
+      triggerEl?.focus();
+      return;
+    }
+
+    if (event.key === 'Tab') {
       isOpen = false;
       return;
     }
+
+    if (options.length === 0) return;
 
     if (event.key === 'ArrowDown') {
       event.preventDefault();
@@ -65,6 +86,12 @@
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       focusedIndex = (focusedIndex - 1 + options.length) % options.length;
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      focusedIndex = 0;
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      focusedIndex = options.length - 1;
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       if (focusedIndex >= 0 && focusedIndex < options.length) {
@@ -95,24 +122,28 @@
   class="custom-select-container {size}"
   class:is-open={isOpen}
   class:is-disabled={disabled}
+  style="--select-accent: {accentColor};"
   bind:this={containerEl}
   on:keydown={handleKeyDown}
 >
   <button
+    bind:this={triggerEl}
     type="button"
     class="select-trigger"
     aria-haspopup="listbox"
     aria-expanded={isOpen}
     aria-disabled={disabled}
-    disabled={disabled}
+    aria-label={ariaLabel || undefined}
+    title={selectedOption ? selectedOption.label : resolvedPlaceholder}
+    {disabled}
     on:click={toggleOpen}
   >
     <div class="selected-content">
       {#if selectedOption?.icon}
-        <span class="opt-icon">{selectedOption.icon}</span>
+        <span class="opt-icon" aria-hidden="true">{selectedOption.icon}</span>
       {/if}
       <span class="opt-label" class:placeholder={!selectedOption}>
-        {selectedOption ? selectedOption.label : placeholder}
+        {selectedOption ? selectedOption.label : resolvedPlaceholder}
       </span>
       {#if selectedOption?.badge}
         <span class="opt-badge">{selectedOption.badge}</span>
@@ -121,6 +152,7 @@
     <svg
       class="chevron"
       class:rotate={isOpen}
+      aria-hidden="true"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -133,7 +165,12 @@
   </button>
 
   {#if isOpen}
-    <div class="select-dropdown" role="listbox">
+    <div
+      class="select-dropdown"
+      class:align-end={dropdownAlign === 'end'}
+      style={dropdownMinWidth ? `min-width: ${dropdownMinWidth};` : ''}
+      role="listbox"
+    >
       {#each options as opt, i}
         <!-- svelte-ignore a11y-click-events-have-key-events -->
         <div
@@ -144,12 +181,13 @@
           class:is-selected={opt.value === value}
           class:is-focused={i === focusedIndex}
           on:click={() => selectOption(opt)}
+          on:pointerenter={() => (focusedIndex = i)}
         >
           <div class="option-left">
             {#if opt.icon}
-              <span class="opt-icon">{opt.icon}</span>
+              <span class="opt-icon" aria-hidden="true">{opt.icon}</span>
             {/if}
-            <span class="option-name">{opt.label}</span>
+            <span class="option-name" title={opt.label}>{opt.label}</span>
             {#if opt.badge}
               <span class="opt-badge">{opt.badge}</span>
             {/if}
@@ -157,6 +195,7 @@
           {#if opt.value === value}
             <svg
               class="check-icon"
+              aria-hidden="true"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -170,7 +209,7 @@
         </div>
       {/each}
       {#if options.length === 0}
-        <div class="select-empty">No options available</div>
+        <div class="select-empty">{$t('common.no_options')}</div>
       {/if}
     </div>
   {/if}
@@ -189,43 +228,42 @@
     align-items: center;
     justify-content: space-between;
     width: 100%;
-    background: var(--color-surface-2, #161b26);
-    border: 1px solid var(--color-border-default, #1f2637);
-    border-radius: var(--radius-md, 6px);
-    color: var(--color-text-primary, #f8fafc);
+    background: var(--bg-well, #20242D);
+    border: 1px solid var(--border-subtle, #272B35);
+    border-radius: var(--radius-sm, 4px);
+    color: var(--text-primary, #F3F4F6);
     cursor: pointer;
-    font-size: 0.825rem;
     font-weight: 500;
-    transition: all var(--transition-fast, 120ms);
-    text-align: left;
-    outline: none;
+    font-family: var(--font-sans);
+    transition: background-color var(--transition-fast), border-color var(--transition-fast);
+    text-align: start;
     box-sizing: border-box;
   }
 
   .sm .select-trigger {
-    padding: 6px 10px;
-    height: 32px;
-    font-size: 0.775rem;
+    padding: 5px 9px;
+    height: 34px;
+    font-size: 12px;
   }
 
   .md .select-trigger {
-    padding: 8px 12px;
-    height: 38px;
-    font-size: 0.825rem;
+    padding: 7px 11px;
+    height: 36px;
+    font-size: 12.5px;
   }
 
   .select-trigger:hover:not(:disabled) {
-    background: var(--color-surface-hover, #252d40);
-    border-color: var(--color-border-bright, #2a344a);
+    background: var(--bg-elevated, #262B36);
+    border-color: var(--border-strong, #363C4A);
   }
 
   .select-trigger:focus-visible {
-    border-color: var(--color-accent-brand, #ff5200);
-    box-shadow: 0 0 0 2px var(--color-accent-brand-subtle, rgba(255, 82, 0, 0.2));
+    border-color: var(--select-accent, #FF5200);
   }
 
   .is-open .select-trigger {
-    border-color: var(--color-accent-brand, #ff5200);
+    border-color: var(--select-accent, #FF5200);
+    background: var(--bg-elevated, #262B36);
   }
 
   .is-disabled .select-trigger {
@@ -236,11 +274,12 @@
   .selected-content {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
     flex: 1;
+    min-width: 0;
   }
 
   .opt-label {
@@ -250,81 +289,86 @@
   }
 
   .opt-label.placeholder {
-    color: var(--color-text-muted, #64748b);
+    color: var(--text-secondary, #9CA3AF);
   }
 
   .opt-icon {
-    font-size: 0.95rem;
+    font-size: 13px;
     line-height: 1;
     display: inline-flex;
     align-items: center;
   }
 
   .opt-badge {
-    font-size: 0.65rem;
-    font-weight: 600;
+    font-size: 10px;
+    font-weight: 700;
     text-transform: uppercase;
     padding: 1px 5px;
-    border-radius: 4px;
-    background: rgba(255, 82, 0, 0.15);
-    color: var(--color-accent-brand, #ff5200);
-    border: 1px solid rgba(255, 82, 0, 0.3);
-    letter-spacing: 0.04em;
+    border-radius: var(--radius-xs, 3px);
+    background: var(--bg-panel, #181B21);
+    color: var(--select-accent, #FF5200);
+    border: 1px solid var(--border-strong, #363C4A);
   }
 
   .chevron {
     width: 14px;
     height: 14px;
-    color: var(--color-text-muted, #64748b);
-    transition: transform var(--transition-fast, 120ms);
+    color: var(--text-secondary, #9CA3AF);
+    transition: transform var(--transition-fast), color var(--transition-fast);
     flex-shrink: 0;
-    margin-inline-start: 8px;
+    margin-inline-start: 6px;
   }
 
   .chevron.rotate {
     transform: rotate(180deg);
-    color: var(--color-accent-brand, #ff5200);
+    color: var(--select-accent, #FF5200);
   }
 
   .select-dropdown {
     position: absolute;
     top: calc(100% + 4px);
-    left: 0;
-    right: 0;
-    background: var(--color-surface-1, #11151f);
-    border: 1px solid var(--color-border-bright, #2a344a);
+    inset-inline-start: 0;
+    min-width: 100%;
+    max-width: 320px;
+    background: var(--bg-panel, #181B21);
+    border: 1px solid var(--border-strong, #363C4A);
     border-radius: var(--radius-md, 6px);
-    box-shadow: var(--shadow-depth-lg, 0 6px 20px rgba(0, 0, 0, 0.55));
+    box-shadow: var(--shadow-depth-lg);
     max-height: 240px;
     overflow-y: auto;
-    z-index: 100;
+    z-index: 250;
     padding: 4px;
     box-sizing: border-box;
+  }
+
+  .select-dropdown.align-end {
+    inset-inline-start: auto;
+    inset-inline-end: 0;
   }
 
   .select-option {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 7px 10px;
+    padding: 7px 9px;
     border-radius: var(--radius-sm, 4px);
-    color: var(--color-text-primary, #f8fafc);
-    font-size: 0.8rem;
+    color: var(--text-primary, #F3F4F6);
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background var(--transition-fast, 120ms);
+    text-align: start;
+    transition: background-color var(--transition-fast);
   }
 
   .select-option:hover,
   .select-option.is-focused {
-    background: var(--color-surface-hover, #252d40);
-    color: #ffffff;
+    background: var(--bg-elevated, #262B36);
   }
 
   .select-option.is-selected {
-    background: rgba(255, 82, 0, 0.12);
-    color: var(--color-accent-brand, #ff5200);
-    font-weight: 600;
+    background: var(--bg-well, #20242D);
+    color: var(--select-accent, #FF5200);
+    font-weight: 700;
   }
 
   .option-left {
@@ -334,6 +378,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
   }
 
   .option-name {
@@ -344,7 +389,7 @@
   .check-icon {
     width: 14px;
     height: 14px;
-    color: var(--color-accent-brand, #ff5200);
+    color: var(--select-accent, #FF5200);
     flex-shrink: 0;
     margin-inline-start: 8px;
   }
@@ -352,22 +397,7 @@
   .select-empty {
     padding: 12px;
     text-align: center;
-    font-size: 0.775rem;
-    color: var(--color-text-muted, #64748b);
-  }
-
-  /* Custom dark scrollbar */
-  .select-dropdown::-webkit-scrollbar {
-    width: 6px;
-  }
-  .select-dropdown::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  .select-dropdown::-webkit-scrollbar-thumb {
-    background: var(--color-border-bright, #2a344a);
-    border-radius: 3px;
-  }
-  .select-dropdown::-webkit-scrollbar-thumb:hover {
-    background: var(--color-neutral-600, #333d56);
+    font-size: 12px;
+    color: var(--text-secondary, #9CA3AF);
   }
 </style>

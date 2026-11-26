@@ -4,29 +4,34 @@ import en from './en.json';
 import ar from './ar.json';
 
 export type Locale = 'en' | 'ar';
-export type NumeralSystem = 'western' | 'eastern';
+export type TextDirection = 'ltr' | 'rtl';
+export type TranslateParams = Record<string, string | number | undefined> & {
+  default?: string;
+};
+
+type TranslationNode = string | { [key: string]: TranslationNode };
 
 export const locale = writable<Locale>('en');
-export const numerals = writable<NumeralSystem>('western');
 
-const easternDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+export const dir = derived(locale, ($locale): TextDirection => ($locale === 'ar' ? 'rtl' : 'ltr'));
 
-export function formatNumber(val: number | string, system: NumeralSystem = 'western'): string {
-  const str = String(val);
-  if (system === 'western') return str;
-  return str.replace(/[0-9]/g, (d) => easternDigits[parseInt(d, 10)]);
-}
-
-const dictionaries: Record<Locale, Record<string, any>> = {
+const dictionaries: Record<Locale, Record<string, TranslationNode>> = {
   en,
   ar,
 };
 
-function getNestedValue(obj: any, path: string): string | undefined {
+function getNestedValue(
+  obj: Record<string, TranslationNode>,
+  path: string,
+): string | undefined {
   const parts = path.split('.');
-  let current: any = obj;
+  let current: TranslationNode | Record<string, TranslationNode> = obj;
   for (const part of parts) {
-    if (current && typeof current === 'object' && part in current) {
+    if (
+      current &&
+      typeof current === 'object' &&
+      Object.prototype.hasOwnProperty.call(current, part)
+    ) {
       current = current[part];
     } else {
       return undefined;
@@ -35,37 +40,45 @@ function getNestedValue(obj: any, path: string): string | undefined {
   return typeof current === 'string' ? current : undefined;
 }
 
-export function translate(currentLocale: Locale, key: string, params?: Record<string, string | number>): string {
+export function translate(
+  currentLocale: Locale,
+  key: string,
+  params?: TranslateParams,
+): string {
   let text = getNestedValue(dictionaries[currentLocale], key);
-  if (text === undefined) {
+  if (text === undefined && currentLocale !== 'en') {
     text = getNestedValue(dictionaries.en, key);
   }
   if (text === undefined) {
-    return key;
+    text = typeof params?.default === 'string' ? params.default : key;
   }
   if (params) {
     for (const [k, v] of Object.entries(params)) {
-      text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+      if (k === 'default' || v === undefined) continue;
+      text = text.replaceAll(`{${k}}`, () => String(v));
     }
   }
   return text;
 }
 
 export const t = derived(locale, ($locale) => {
-  return (key: string, params?: Record<string, string | number>): string => {
+  return (key: string, params?: TranslateParams): string => {
     return translate($locale, key, params);
   };
 });
 
-export async function setLanguage(lang: 'en' | 'ar') {
-  locale.set(lang);
+export async function setLocale(lang: Locale): Promise<void> {
+  const next: Locale = lang === 'ar' ? 'ar' : 'en';
+  locale.set(next);
   if (typeof document !== 'undefined') {
-    document.documentElement.lang = lang;
-    document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+    document.documentElement.lang = next;
+    document.documentElement.dir = next === 'ar' ? 'rtl' : 'ltr';
   }
   try {
-    await invoke('set_language', { language: lang });
+    await invoke('set_language', { language: next });
   } catch (e) {
     console.warn('Could not persist language via IPC:', e);
   }
 }
+
+export const setLanguage = setLocale;

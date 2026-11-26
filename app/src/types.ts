@@ -4,6 +4,8 @@ export type { SelectOption } from './lib/CustomSelect.svelte';
 
 export type ChannelId = 'master' | 'game' | 'chat' | 'media' | 'aux' | 'mic';
 
+export type MicTestState = 'idle' | 'recording' | 'playing_loop';
+
 export interface AudioDevice {
   id: number;
   name: string;
@@ -49,6 +51,9 @@ export interface NoiseCancellerConfig {
   enabled: boolean;
   amount: number;
   vad_threshold: number;
+  background_suppression?: boolean;
+  impact_suppression?: boolean;
+  ambient_reduction?: boolean;
 }
 
 export interface CompressorConfig {
@@ -76,20 +81,31 @@ export interface LimiterConfig {
   release_ms: number;
 }
 
+export interface SpatialConfig {
+  enabled: boolean;
+  immersion_pct: number;
+  distance_pct?: number;
+}
+
+export interface SmartVolumeConfig {
+  enabled: boolean;
+  mode: string;
+}
+
 export interface Preset {
   schema: number;
   id: string;
   name: string;
   description: string;
-  category: 'game' | 'chat' | 'media' | 'mic' | 'custom';
+  category: 'game' | 'chat' | 'media' | 'aux' | 'mic' | 'custom';
   tags: string[];
   eq: EqConfig;
   noise_canceller?: NoiseCancellerConfig;
   compressor?: CompressorConfig;
   noise_gate?: NoiseGateConfig;
   limiter?: LimiterConfig;
-  spatial?: { enabled: boolean; immersion_pct: number };
-  smart_volume?: { enabled: boolean; mode: string };
+  spatial?: SpatialConfig;
+  smart_volume?: SmartVolumeConfig;
 }
 
 export interface AppRouteRule {
@@ -123,6 +139,7 @@ export interface VoiceggConfig {
   app_volumes?: Record<string, number>;
   app_muted?: Record<string, boolean>;
   auto_game_detection: boolean;
+  close_to_tray?: boolean;
   preferred_output_device?: string | null;
   preferred_input_device?: string | null;
   streamer_mode?: boolean;
@@ -145,6 +162,9 @@ export interface PluginCapabilities {
 export interface ChannelMeter {
   peak_dbfs: number;
   rms_dbfs: number;
+  gate_open?: boolean;
+  compressor_gr_db?: number;
+  ai_lsnr_db?: number;
 }
 
 export interface SystemStatus {
@@ -155,4 +175,5 @@ export interface SystemStatus {
   capabilities: PluginCapabilities;
   mic_monitor_enabled: boolean;
   mic_monitor_volume: number;
+  mic_test_state?: MicTestState;
 }

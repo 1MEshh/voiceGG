@@ -1,16 +1,26 @@
 <script lang="ts">
+  import { t } from './i18n';
+
   export let value: number = 0;
   export let min: number = 0;
   export let max: number = 100;
   export let step: number = 1;
   export let centerDetent: boolean = false;
-  export let defaultValue: number = centerDetent ? 0 : 0;
+  export let defaultValue: number | undefined = undefined;
   export let unit: string = '';
   export let label: string = '';
+  export let ariaLabel: string = '';
   export let accentColor: string = '#FF5200';
+  export let leftColor: string = '';
+  export let rightColor: string = '';
+  export let zoneStart: number | null = null;
+  export let zoneEnd: number | null = null;
+  export let zoneColor: string = 'rgba(255, 82, 0, 0.24)';
   export let disabled: boolean = false;
   export let size: 'sm' | 'md' = 'md';
   export let onChange: ((val: number) => void) | undefined = undefined;
+  export let onCommit: ((val: number) => void) | undefined = undefined;
+  export let onDragStateChange: ((dragging: boolean) => void) | undefined = undefined;
 
   let trackEl: HTMLElement | null = null;
   let isDragging = false;
@@ -20,15 +30,47 @@
     localValue = value;
   }
 
+  $: stepDecimals = step < 1 ? Math.max(1, String(step).split('.')[1]?.length ?? 1) : 0;
+
+  function roundStep(val: number): number {
+    if (step <= 0) return val;
+    const stepped = Math.round((val - min) / step) * step + min;
+    const clamped = Math.max(min, Math.min(max, stepped));
+    return Number(clamped.toFixed(stepDecimals));
+  }
+
+  // Always clamp defaultValue strictly inside [min, max]
+  $: resolvedDefault = (() => {
+    const raw = defaultValue !== undefined ? defaultValue : centerDetent ? 0 : min;
+    return roundStep(Math.min(max, Math.max(min, raw)));
+  })();
+
   $: range = max - min;
   $: normalizedPos = range > 0 ? Math.max(0, Math.min(1, (localValue - min) / range)) : 0;
   $: thumbPercent = normalizedPos * 100;
 
   // Center detent fill calculations
-  $: centerNorm = range > 0 ? (0 - min) / range : 0.5;
+  $: centerNorm = range > 0 ? Math.max(0, Math.min(1, (0 - min) / range)) : 0.5;
   $: centerPercent = centerNorm * 100;
   $: fillLeft = centerDetent ? Math.min(centerPercent, thumbPercent) : 0;
   $: fillWidth = centerDetent ? Math.abs(thumbPercent - centerPercent) : thumbPercent;
+
+  // Dynamic fill & thumb color supporting dual-color tracks (e.g. ChatMix Game <-> Chat)
+  $: activeFillColor = (() => {
+    if (centerDetent && leftColor && rightColor) {
+      if (localValue < 0) return leftColor;
+      if (localValue > 0) return rightColor;
+      return accentColor;
+    }
+    return accentColor;
+  })();
+
+  // Optional highlight zone geometry (e.g. 70-100% Voice-Only Isolation Zone)
+  $: hasZone = zoneStart !== null && zoneEnd !== null && range > 0 && zoneEnd > zoneStart;
+  $: zoneLeftPct = hasZone ? Math.max(0, Math.min(100, (((zoneStart as number) - min) / range) * 100)) : 0;
+  $: zoneWidthPct = hasZone
+    ? Math.max(0, Math.min(100 - zoneLeftPct, (((zoneEnd as number) - (zoneStart as number)) / range) * 100))
+    : 0;
 
   function updateFromClientX(clientX: number) {
     if (!trackEl || disabled) return;
@@ -38,12 +80,10 @@
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     let rawVal = min + ratio * range;
 
-    if (step > 0) {
-      rawVal = Math.round(rawVal / step) * step;
-    }
+    rawVal = roundStep(rawVal);
 
-    // Snap to 0 if centerDetent and within 3% range
-    if (centerDetent && Math.abs(rawVal) <= Math.abs(range * 0.03)) {
+    // Snap cleanly to 0 if centerDetent and within 3% deadzone
+    if (centerDetent && min < 0 && max > 0 && Math.abs(rawVal) <= Math.abs(range * 0.03)) {
       rawVal = 0;
     }
 
@@ -52,13 +92,14 @@
     if (rawVal !== localValue) {
       localValue = rawVal;
       value = rawVal;
-      if (onChange) onChange(rawVal);
+      onChange?.(rawVal);
     }
   }
 
   function handlePointerDown(e: PointerEvent) {
     if (disabled || e.button !== 0) return;
     isDragging = true;
+    onDragStateChange?.(true);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     updateFromClientX(e.clientX);
   }
@@ -71,18 +112,21 @@
   function handlePointerUp(e: PointerEvent) {
     if (!isDragging) return;
     isDragging = false;
+    onDragStateChange?.(false);
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
-      // Ignored
+      // Ignored if capture already released
     }
+    onCommit?.(localValue);
   }
 
   function handleDoubleClick() {
     if (disabled) return;
-    localValue = defaultValue;
-    value = defaultValue;
-    if (onChange) onChange(defaultValue);
+    localValue = resolvedDefault;
+    value = resolvedDefault;
+    onChange?.(resolvedDefault);
+    onCommit?.(resolvedDefault);
   }
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -91,32 +135,40 @@
     if (e.key === 'ArrowRight' || e.key === 'ArrowUp') delta = e.shiftKey ? step * 5 : step;
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') delta = e.shiftKey ? -step * 5 : -step;
     else if (e.key === 'Home') {
+      e.preventDefault();
       localValue = min;
       value = min;
-      if (onChange) onChange(min);
+      onChange?.(min);
+      onCommit?.(min);
       return;
     } else if (e.key === 'End') {
+      e.preventDefault();
       localValue = max;
       value = max;
-      if (onChange) onChange(max);
+      onChange?.(max);
+      onCommit?.(max);
       return;
     }
 
     if (delta !== 0) {
       e.preventDefault();
-      const newVal = Math.max(min, Math.min(max, localValue + delta));
+      const newVal = roundStep(Math.max(min, Math.min(max, localValue + delta)));
       if (newVal !== localValue) {
         localValue = newVal;
         value = newVal;
-        if (onChange) onChange(newVal);
+        onChange?.(newVal);
+        onCommit?.(newVal);
       }
     }
   }
 
   function formatValue(v: number): string {
-    let str = step < 1 ? v.toFixed(1) : v.toString();
-    if (unit.trim() === 'dB' && v > 0) str = '+' + str;
-    return unit ? `${str} ${unit.trim()}` : str;
+    const trimmedUnit = unit.trim();
+    let str = stepDecimals > 0 ? v.toFixed(stepDecimals) : String(Math.round(v));
+    if (trimmedUnit === 'dB' && v > 0) str = '+' + str;
+    if (!trimmedUnit) return str;
+    if (trimmedUnit === '%' || trimmedUnit === ':1') return `${str}${trimmedUnit}`;
+    return `${str} ${trimmedUnit}`;
   }
 </script>
 
@@ -126,7 +178,7 @@
       <span class="slider-label">
         {#if $$slots.label}<slot name="label" />{:else}{label}{/if}
       </span>
-      <span class="slider-value" style="color: {accentColor};">
+      <span class="slider-value numeric-ltr" dir="ltr" style="color: {activeFillColor};">
         {formatValue(localValue)}
       </span>
     </div>
@@ -135,6 +187,7 @@
   <!-- svelte-ignore a11y-no-static-element-interactions -->
   <div
     class="slider-track-rail"
+    dir="ltr"
     bind:this={trackEl}
     on:pointerdown={handlePointerDown}
     on:pointermove={handlePointerMove}
@@ -143,26 +196,35 @@
     on:dblclick={handleDoubleClick}
     on:keydown={handleKeyDown}
     role="slider"
-    tabindex="0"
-    aria-label={label || 'Slider'}
+    tabindex={disabled ? -1 : 0}
+    aria-label={ariaLabel || label || $t('mixer.fader')}
     aria-valuemin={min}
     aria-valuemax={max}
     aria-valuenow={localValue}
     aria-valuetext={formatValue(localValue)}
+    aria-disabled={disabled}
   >
     <div class="rail-slot">
+      {#if hasZone}
+        <div
+          class="rail-zone"
+          style="left: {zoneLeftPct}%; width: {zoneWidthPct}%; background-color: {zoneColor};"
+          aria-hidden="true"
+        ></div>
+      {/if}
+
       <div
         class="rail-fill"
-        style="left: {fillLeft}%; width: {fillWidth}%; background-color: {accentColor};"
+        style="left: {fillLeft}%; width: {fillWidth}%; background-color: {activeFillColor};"
       ></div>
 
       {#if centerDetent}
-        <div class="center-detent-marker" style="left: {centerPercent}%;"></div>
+        <div class="center-detent-marker" style="left: {centerPercent}%;" aria-hidden="true"></div>
       {/if}
     </div>
 
     <div class="slider-thumb" style="left: {thumbPercent}%;">
-      <div class="thumb-groove" style="background-color: {accentColor};"></div>
+      <div class="thumb-groove" style="background-color: {activeFillColor};"></div>
     </div>
   </div>
 </div>
@@ -181,19 +243,23 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 0.75rem;
+    gap: 8px;
+    font-size: 11.5px;
   }
 
   .slider-label {
-    color: var(--color-neutral-300, #CBD5E1);
+    color: var(--text-secondary, #9CA3AF);
     font-weight: 600;
   }
 
   .slider-value {
+    direction: ltr;
+    unicode-bidi: isolate;
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-    font-size: 0.725rem;
+    font-size: 11.5px;
     font-weight: 700;
+    flex-shrink: 0;
   }
 
   .slider-track-rail {
@@ -205,29 +271,39 @@
     cursor: pointer;
     touch-action: none;
     outline: none;
+    direction: ltr;
   }
 
   .slider-track-rail:focus-visible .slider-thumb {
-    outline: 2px solid var(--color-accent-brand, #FF5200);
+    outline: 2px solid var(--focus-ring-color, #FF5200);
     outline-offset: 2px;
   }
 
   .rail-slot {
     position: relative;
     width: 100%;
-    height: 4px;
-    background: var(--color-neutral-950, #08090C);
-    border: 1px solid var(--color-border-default, #232834);
-    border-radius: 2px;
+    height: 5px;
+    background: var(--bg-app, #111317);
+    border: 1px solid var(--border-subtle, #272B35);
+    border-radius: 3px;
     overflow: hidden;
+  }
+
+  .rail-zone {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-left: 1px solid rgba(255, 255, 255, 0.25);
+    pointer-events: none;
   }
 
   .rail-fill {
     position: absolute;
     top: 0;
     bottom: 0;
-    border-radius: 1px;
-    opacity: 0.9;
+    border-radius: 2px;
+    opacity: 0.92;
+    pointer-events: none;
   }
 
   .center-detent-marker {
@@ -236,20 +312,21 @@
     bottom: 0;
     width: 2px;
     transform: translateX(-50%);
-    background: var(--color-neutral-400, #94A3B8);
+    background: var(--text-secondary, #9CA3AF);
     z-index: 1;
+    pointer-events: none;
   }
 
   .slider-thumb {
     position: absolute;
     top: 50%;
     transform: translate(-50%, -50%);
-    width: 14px;
-    height: 18px;
-    background: var(--color-neutral-200, #E2E8F0);
-    border: 1px solid var(--color-neutral-950, #08090C);
+    width: 13px;
+    height: 17px;
+    background: #E5E7EB;
+    border: 1px solid var(--bg-app, #111317);
     border-radius: 3px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+    box-shadow: var(--shadow-depth-sm);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -263,12 +340,16 @@
 
   .thumb-groove {
     width: 2px;
-    height: 10px;
+    height: 9px;
     border-radius: 1px;
   }
 
   .sm .slider-track-rail {
     height: 16px;
+  }
+
+  .sm .rail-slot {
+    height: 4px;
   }
 
   .sm .slider-thumb {
@@ -277,11 +358,11 @@
   }
 
   .sm .thumb-groove {
-    height: 8px;
+    height: 7px;
   }
 
   .disabled {
-    opacity: 0.45;
+    opacity: 0.42;
     pointer-events: none;
   }
 </style>

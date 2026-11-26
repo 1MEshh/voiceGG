@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { SystemStatus, AudioDevice } from '../types';
+  import type { SystemStatus } from '../types';
   import CustomSelect, { type SelectOption } from './CustomSelect.svelte';
   import {
     X,
@@ -11,32 +11,35 @@
     Headphones,
     Minimize2,
   } from '@lucide/svelte';
-  import { invoke } from '@tauri-apps/api/core';
   import { t, locale, setLanguage } from './i18n';
 
   export let isOpen: boolean;
   export let status: SystemStatus;
   export let onClose: () => void;
   export let onPanicReset: () => void;
-  export let onToggleAutoDetect: ((enabled: boolean) => void) | undefined = undefined;
-  export let onSetQuantum: ((quantum: number) => void) | undefined = undefined;
-  export let onSetChannelColor: ((channel: string, color: string) => void) | undefined = undefined;
+  export let onQuitApp: () => void;
+  export let onToggleAutoDetect: (enabled: boolean) => void;
+  export let onSetCloseToTray: (enabled: boolean) => void;
+  export let onSetDevice: (deviceType: 'sink' | 'source', deviceName: string) => void;
+  export let onSetQuantum: (quantum: number) => void;
 
-  // Suppress unused warning while maintaining prop compatibility for callers
-  $: if (false) console.log(onSetChannelColor);
+  let pendingConfirm: 'panic' | 'quit' | null = null;
 
-  // Reactive state synced with status.config
+  $: if (!isOpen) {
+    pendingConfirm = null;
+  }
+
   $: autoDetect = status?.config?.auto_game_detection ?? true;
-  $: closeToTray = (status?.config as any)?.close_to_tray ?? true;
+  $: closeToTray = status?.config?.close_to_tray ?? true;
   $: currentQuantum = String(status?.config?.buffer_quantum || 256);
 
-  const quantumOptions: SelectOption[] = [
-    { value: '64', label: '64 Samples (1.3 ms — Ultra-Low Latency)' },
-    { value: '128', label: '128 Samples (2.6 ms — Competitive Gaming)' },
-    { value: '256', label: '256 Samples (5.3 ms — Balanced Pro Audio)' },
-    { value: '512', label: '512 Samples (10.6 ms — High Stability)' },
-    { value: '1024', label: '1024 Samples (21.3 ms — Maximum Buffer)' },
-  ];
+  $: quantumOptions = [
+    { value: '64', label: $t('settings.quantum_64') },
+    { value: '128', label: $t('settings.quantum_128') },
+    { value: '256', label: $t('settings.quantum_256') },
+    { value: '512', label: $t('settings.quantum_512') },
+    { value: '1024', label: $t('settings.quantum_1024') },
+  ] as SelectOption[];
 
   $: playbackDeviceOptions = [
     { value: 'default', label: $t('mixer.default_sink') },
@@ -52,85 +55,33 @@
       .map((d) => ({ value: d.name, label: d.description || d.name })),
   ];
 
-  async function handleToggleAutoDetect(enabled: boolean) {
-    if (status?.config) {
-      status.config.auto_game_detection = enabled;
-      status = { ...status };
-    }
-    onToggleAutoDetect?.(enabled);
-    try {
-      await invoke('set_auto_game_detection', { enabled });
-    } catch (e) {
-      console.error('Failed to set auto game detection:', e);
-    }
-  }
-
-  async function handleSetCloseToTray(enabled: boolean) {
-    if (status?.config) {
-      (status.config as any).close_to_tray = enabled;
-      status = { ...status };
-    }
-    try {
-      await invoke('set_close_to_tray', { enabled });
-    } catch (e) {
-      console.error('Failed to set close to tray behavior:', e);
-    }
-  }
-
-  async function handleSetAudioDevice(deviceType: 'sink' | 'source', deviceName: string) {
-    if (status?.config) {
-      if (deviceType === 'sink') {
-        status.config.preferred_output_device = deviceName === 'default' ? null : deviceName;
-      } else {
-        status.config.preferred_input_device = deviceName === 'default' ? null : deviceName;
-      }
-      status = { ...status };
-    }
-    try {
-      await invoke('set_audio_device', { deviceType, deviceName });
-    } catch (e) {
-      console.error(`Failed to set ${deviceType} device:`, e);
-    }
-  }
-
-  async function handleSetQuantum(quantumVal: number) {
-    if (status?.config) {
-      status.config.buffer_quantum = quantumVal;
-      status = { ...status };
-    }
-    onSetQuantum?.(quantumVal);
-    try {
-      await invoke('set_quantum', { quantum: quantumVal });
-    } catch (e) {
-      console.error('Failed to set quantum buffer:', e);
-    }
-  }
-
-  function handlePanicReset() {
-    if (confirm($t('settings.confirm_panic'))) {
+  function executeConfirmedAction() {
+    const action = pendingConfirm;
+    pendingConfirm = null;
+    if (action === 'panic') {
       onPanicReset();
+    } else if (action === 'quit') {
+      onQuitApp();
     }
   }
 
-  async function handleQuit() {
-    if (confirm($t('settings.confirm_quit'))) {
-      try {
-        await invoke('quit_app');
-      } catch (e) {
-        console.error('Failed to quit app:', e);
+  function handleWindowKeyDown(e: KeyboardEvent) {
+    if (!isOpen) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (pendingConfirm) {
+        pendingConfirm = null;
+      } else {
+        onClose();
       }
     }
   }
 </script>
 
-<svelte:window on:keydown={(e) => { if (isOpen && e.key === 'Escape') onClose(); }} />
+<svelte:window on:keydown={handleWindowKeyDown} />
 
 {#if isOpen}
-  <div
-    class="modal-backdrop"
-    role="presentation"
-    on:click={onClose}
-  >
+  <div class="modal-backdrop" role="presentation" on:click={onClose}>
     <div
       class="modal-window"
       role="dialog"
@@ -142,19 +93,19 @@
     >
       <div class="modal-header">
         <div class="header-left">
-          <Settings size={18} color="var(--color-accent-brand)" />
+          <Settings size={18} color="var(--color-accent-brand)" aria-hidden="true" />
           <span class="modal-title">{$t('settings.title')}</span>
         </div>
-        <button class="close-btn" aria-label={$t('settings.close')} on:click={onClose}>
-          <X size={18} />
+        <button type="button" class="close-btn" aria-label={$t('settings.close')} on:click={onClose}>
+          <X size={18} aria-hidden="true" />
         </button>
       </div>
 
       <div class="modal-body">
-        <!-- Language Selection Section -->
+        <!-- Language Selection -->
         <div class="setting-section">
           <div class="section-title-row">
-            <Globe size={16} color="var(--color-accent-brand)" />
+            <Globe size={15} color="var(--color-accent-brand)" aria-hidden="true" />
             <span class="section-title">{$t('settings.language_section')}</span>
           </div>
           <div class="setting-card">
@@ -185,11 +136,11 @@
           </div>
         </div>
 
-        <!-- Window Close Behavior Section -->
+        <!-- Window & Tray Behavior (fixed duplicate heading!) -->
         <div class="setting-section">
           <div class="section-title-row">
-            <Minimize2 size={16} color="var(--color-accent-info)" />
-            <span class="section-title">{$t('settings.close_behavior')}</span>
+            <Minimize2 size={15} color="var(--color-accent-info)" aria-hidden="true" />
+            <span class="section-title">{$t('nav.minimize_to_bg')}</span>
           </div>
           <div class="setting-card">
             <div class="card-left">
@@ -202,7 +153,7 @@
                 class="lang-pill"
                 class:active={closeToTray}
                 aria-pressed={closeToTray}
-                on:click={() => handleSetCloseToTray(true)}
+                on:click={() => onSetCloseToTray(true)}
               >
                 {$t('settings.close_to_tray')}
               </button>
@@ -211,7 +162,7 @@
                 class="lang-pill"
                 class:active={!closeToTray}
                 aria-pressed={!closeToTray}
-                on:click={() => handleSetCloseToTray(false)}
+                on:click={() => onSetCloseToTray(false)}
               >
                 {$t('settings.close_and_quit')}
               </button>
@@ -219,10 +170,10 @@
           </div>
         </div>
 
-        <!-- Hardware Audio Devices Section -->
+        <!-- Hardware Audio Devices -->
         <div class="setting-section">
           <div class="section-title-row">
-            <Headphones size={16} color="var(--color-accent-brand)" />
+            <Headphones size={15} color="var(--color-accent-brand)" aria-hidden="true" />
             <span class="section-title">{$t('settings.devices_section')}</span>
           </div>
           <div class="setting-card">
@@ -235,7 +186,8 @@
                 value={status?.config?.preferred_output_device || 'default'}
                 options={playbackDeviceOptions}
                 size="sm"
-                onChange={(val) => handleSetAudioDevice('sink', val)}
+                ariaLabel={$t('mixer.playback_select_aria')}
+                onChange={(val) => onSetDevice('sink', val)}
               />
             </div>
           </div>
@@ -249,16 +201,17 @@
                 value={status?.config?.preferred_input_device || 'default'}
                 options={micDeviceOptions}
                 size="sm"
-                onChange={(val) => handleSetAudioDevice('source', val)}
+                ariaLabel={$t('mixer.mic_select_aria')}
+                onChange={(val) => onSetDevice('source', val)}
               />
             </div>
           </div>
         </div>
 
-        <!-- Audio Safety & Quantum Section -->
+        <!-- Audio Engine & Latency -->
         <div class="setting-section">
           <div class="section-title-row">
-            <ShieldCheck size={16} color="var(--color-accent-success)" />
+            <ShieldCheck size={15} color="var(--color-accent-success)" aria-hidden="true" />
             <span class="section-title">{$t('settings.audio_safety')}</span>
           </div>
           <div class="setting-card">
@@ -266,7 +219,9 @@
               <span class="card-label">{$t('settings.limiter_title')}</span>
               <span class="card-desc">{$t('settings.limiter_desc')}</span>
             </div>
-            <span class="badge active-badge">{$t('settings.mandatory_active')}</span>
+            <span class="badge active-badge numeric-ltr" dir="ltr">
+              {$t('settings.mandatory_active')}
+            </span>
           </div>
           <div class="setting-card">
             <div class="card-left">
@@ -278,16 +233,17 @@
                 value={currentQuantum}
                 options={quantumOptions}
                 size="sm"
-                onChange={(val) => handleSetQuantum(Number(val))}
+                ariaLabel={$t('settings.low_latency_quantum')}
+                onChange={(val) => onSetQuantum(Number(val))}
               />
             </div>
           </div>
         </div>
 
-        <!-- Auto Game Detection Section -->
+        <!-- Gaming Integration -->
         <div class="setting-section">
           <div class="section-title-row">
-            <Cpu size={16} color="var(--color-accent-info)" />
+            <Cpu size={15} color="var(--color-accent-info)" aria-hidden="true" />
             <span class="section-title">{$t('settings.gaming_integration')}</span>
           </div>
           <div class="setting-card">
@@ -300,17 +256,17 @@
                 type="checkbox"
                 aria-label={$t('settings.toggle_auto_game_aria')}
                 checked={autoDetect}
-                on:change={(e) => handleToggleAutoDetect(e.currentTarget.checked)}
+                on:change={(e) => onToggleAutoDetect(e.currentTarget.checked)}
               />
               <span class="toggle-slider"></span>
             </label>
           </div>
         </div>
 
-        <!-- Emergency Reset & Shutdown -->
+        <!-- Emergency Restore & Shutdown -->
         <div class="setting-section danger-section">
           <div class="section-title-row">
-            <AlertTriangle size={16} color="var(--color-accent-danger)" />
+            <AlertTriangle size={15} color="var(--color-accent-danger)" aria-hidden="true" />
             <span class="section-title text-red">{$t('settings.emergency_restore')}</span>
           </div>
           <div class="danger-card">
@@ -319,9 +275,10 @@
               <span class="card-desc">{$t('settings.reset_desc')}</span>
             </div>
             <button
+              type="button"
               class="danger-btn"
               aria-label={$t('settings.restore_aria')}
-              on:click={handlePanicReset}
+              on:click={() => (pendingConfirm = 'panic')}
             >
               {$t('settings.restore_defaults')}
             </button>
@@ -332,9 +289,10 @@
               <span class="card-desc">{$t('settings.quit_desc')}</span>
             </div>
             <button
-              class="danger-btn quit-action-btn"
+              type="button"
+              class="danger-btn"
               aria-label={$t('settings.quit_title')}
-              on:click={handleQuit}
+              on:click={() => (pendingConfirm = 'quit')}
             >
               {$t('settings.quit_btn')}
             </button>
@@ -344,9 +302,58 @@
         <!-- Version Info -->
         <div class="version-row">
           <span class="version-label">{$t('settings.version')}</span>
-          <span class="version-val">{$t('settings.version_value')}</span>
+          <span class="version-val numeric-ltr" dir="ltr">{$t('settings.version_value')}</span>
         </div>
       </div>
+
+      <!-- Dark In-App Confirmation Dialog (Zero double/native confirm()) -->
+      {#if pendingConfirm}
+        <div
+          class="confirm-overlay"
+          role="presentation"
+          on:click={() => (pendingConfirm = null)}
+        >
+          <div
+            class="confirm-box"
+            role="alertdialog"
+            tabindex="-1"
+            aria-modal="true"
+            aria-label={pendingConfirm === 'panic'
+              ? $t('settings.confirm_panic_title')
+              : $t('settings.confirm_quit_title')}
+            on:click|stopPropagation
+            on:keydown|stopPropagation
+          >
+            <div class="confirm-header">
+              <AlertTriangle size={17} color="var(--color-accent-danger)" aria-hidden="true" />
+              <h4>
+                {pendingConfirm === 'panic'
+                  ? $t('settings.confirm_panic_title')
+                  : $t('settings.confirm_quit_title')}
+              </h4>
+            </div>
+            <p class="confirm-desc">
+              {pendingConfirm === 'panic'
+                ? $t('settings.confirm_panic')
+                : $t('settings.confirm_quit')}
+            </p>
+            <div class="confirm-actions">
+              <button
+                type="button"
+                class="confirm-cancel-btn"
+                on:click={() => (pendingConfirm = null)}
+              >
+                {$t('common.cancel')}
+              </button>
+              <button type="button" class="danger-btn" on:click={executeConfirmedAction}>
+                {pendingConfirm === 'panic'
+                  ? $t('settings.restore_defaults')
+                  : $t('settings.quit_btn')}
+              </button>
+            </div>
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
 {/if}
@@ -355,20 +362,21 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(7, 9, 13, 0.78);
-    backdrop-filter: blur(8px);
+    background: rgba(11, 13, 17, 0.82);
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    z-index: 200;
   }
 
   .modal-window {
-    width: 660px;
-    max-height: 85vh;
-    background: var(--color-surface-1);
-    border: 1px solid var(--color-border-default);
-    border-radius: var(--radius-lg);
+    position: relative;
+    width: 680px;
+    max-width: calc(100vw - 32px);
+    max-height: 86vh;
+    background: var(--bg-panel, #181B21);
+    border: 1px solid var(--border-strong, #363C4A);
+    border-radius: var(--radius-lg, 8px);
     box-shadow: var(--shadow-depth-lg);
     display: flex;
     flex-direction: column;
@@ -381,55 +389,57 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 20px;
-    background: var(--color-surface-2);
-    border-bottom: 1px solid var(--color-border-default);
+    padding: 15px 20px;
+    background: var(--bg-well, #20242D);
+    border-bottom: 1px solid var(--border-subtle, #272B35);
   }
 
   .header-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
   }
 
   .modal-title {
     font-size: 13px;
     font-weight: 800;
-    color: var(--color-text-primary);
-    letter-spacing: 0.5px;
+    color: var(--text-primary, #F3F4F6);
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
   }
 
   .close-btn {
     background: transparent;
     border: 1px solid transparent;
-    color: var(--color-text-secondary);
+    color: var(--text-secondary, #9CA3AF);
     cursor: pointer;
     width: 32px;
     height: 32px;
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-sm, 4px);
     transition: color var(--transition-fast), background-color var(--transition-fast), border-color var(--transition-fast);
   }
+
   .close-btn:hover {
-    color: var(--color-text-primary);
-    background-color: var(--color-surface-3);
-    border-color: var(--color-border-bright);
+    color: var(--text-primary, #F3F4F6);
+    background-color: var(--bg-elevated, #262B36);
+    border-color: var(--border-strong, #363C4A);
   }
 
   .modal-body {
     padding: 20px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 18px;
     overflow-y: auto;
   }
 
   .setting-section {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
 
   .section-title-row {
@@ -441,19 +451,21 @@
   .section-title {
     font-size: 11px;
     font-weight: 800;
-    color: var(--color-text-secondary);
+    color: var(--text-secondary, #9CA3AF);
     letter-spacing: 0.5px;
+    text-transform: uppercase;
   }
 
   .text-red {
-    color: var(--color-accent-danger);
+    color: var(--color-accent-danger, #EF4444);
   }
 
-  .setting-card, .danger-card {
-    background: var(--color-surface-2);
-    border: 1px solid var(--color-border-default);
-    border-radius: var(--radius-md);
-    padding: 14px 16px;
+  .setting-card,
+  .danger-card {
+    background: var(--bg-well, #20242D);
+    border: 1px solid var(--border-subtle, #272B35);
+    border-radius: var(--radius-md, 6px);
+    padding: 13px 16px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -461,7 +473,7 @@
   }
 
   .danger-card {
-    border-color: var(--color-accent-danger);
+    border-color: rgba(239, 68, 68, 0.45);
     background: var(--color-accent-danger-subtle);
   }
 
@@ -476,34 +488,33 @@
   .card-label {
     font-size: 13px;
     font-weight: 700;
-    color: var(--color-text-primary);
+    color: var(--text-primary, #F3F4F6);
   }
 
   .card-desc {
-    font-size: 11px;
-    color: var(--color-text-secondary);
+    font-size: 11.5px;
+    color: var(--text-secondary, #9CA3AF);
     line-height: 1.4;
   }
 
   .badge {
     padding: 4px 8px;
-    border-radius: var(--radius-sm);
-    font-size: 10px;
+    border-radius: var(--radius-sm, 4px);
+    font-size: 10.5px;
     font-weight: 700;
-    font-family: var(--font-mono);
     white-space: nowrap;
   }
 
   .active-badge {
     background: var(--color-accent-success-subtle);
-    border: 1px solid var(--color-accent-success);
-    color: var(--color-accent-success);
+    border: 1px solid var(--color-accent-success, #00E599);
+    color: var(--color-accent-success, #00E599);
   }
 
   .toggle-switch {
     position: relative;
     display: inline-block;
-    width: 36px;
+    width: 38px;
     height: 20px;
     flex-shrink: 0;
   }
@@ -517,35 +528,38 @@
   .toggle-slider {
     position: absolute;
     cursor: pointer;
-    top: 0; left: 0; right: 0; bottom: 0;
-    background-color: var(--color-surface-3);
-    border: 1px solid var(--color-border-default);
+    inset: 0;
+    background-color: var(--bg-app, #111317);
+    border: 1px solid var(--border-strong, #363C4A);
     transition: background-color var(--transition-fast), border-color var(--transition-fast);
     border-radius: 20px;
   }
 
   .toggle-slider:before {
     position: absolute;
-    content: "";
+    content: '';
     height: 14px;
     width: 14px;
     left: 2px;
     bottom: 2px;
-    background-color: var(--color-neutral-200);
-    border: 1px solid var(--color-border-bright);
-    transition: transform var(--transition-fast);
+    background-color: var(--text-secondary, #9CA3AF);
+    transition: transform var(--transition-fast), background-color var(--transition-fast);
     border-radius: 50%;
   }
 
-  input:checked + .toggle-slider {
+  .toggle-switch input:checked + .toggle-slider {
     background-color: var(--color-accent-brand-subtle);
-    border-color: var(--color-accent-brand);
+    border-color: var(--color-accent-brand, #FF5200);
   }
 
-  input:checked + .toggle-slider:before {
-    transform: translateX(16px);
-    background-color: var(--color-accent-brand);
-    border-color: var(--color-accent-brand);
+  .toggle-switch input:checked + .toggle-slider:before {
+    transform: translateX(18px);
+    background-color: var(--color-accent-brand, #FF5200);
+  }
+
+  .toggle-switch input:focus-visible + .toggle-slider {
+    outline: 2px solid var(--focus-ring-color, #FF5200);
+    outline-offset: 2px;
   }
 
   .quantum-select-wrapper,
@@ -555,12 +569,12 @@
   }
 
   .danger-btn {
-    padding: 8px 16px;
-    min-height: 36px;
-    background: var(--color-accent-danger);
+    padding: 8px 15px;
+    min-height: 34px;
+    background: var(--color-accent-danger, #EF4444);
     border: none;
-    border-radius: var(--radius-sm);
-    color: white;
+    border-radius: var(--radius-sm, 4px);
+    color: #FFFFFF;
     font-size: 11px;
     font-weight: 700;
     font-family: var(--font-sans);
@@ -571,34 +585,25 @@
   }
 
   .danger-btn:hover {
-    background: #DC2626;
-  }
-
-  .quit-action-btn {
-    background: #dc2626;
-    border: 1px solid #b91c1c;
-  }
-
-  .quit-action-btn:hover {
-    background: #b91c1c;
+    background: var(--color-accent-danger-hover, #DC2626);
   }
 
   .lang-selector {
     display: flex;
-    gap: 6px;
-    background: var(--color-surface-3);
-    padding: 4px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--color-border-default);
+    gap: 4px;
+    background: var(--bg-app, #111317);
+    padding: 3px;
+    border-radius: var(--radius-sm, 4px);
+    border: 1px solid var(--border-subtle, #272B35);
     flex-shrink: 0;
   }
 
   .lang-pill {
-    padding: 6px 14px;
+    padding: 6px 13px;
     background: transparent;
     border: 1px solid transparent;
-    border-radius: var(--radius-sm);
-    color: var(--color-text-secondary);
+    border-radius: var(--radius-xs, 3px);
+    color: var(--text-secondary, #9CA3AF);
     font-size: 11px;
     font-weight: 700;
     font-family: var(--font-sans);
@@ -608,14 +613,13 @@
   }
 
   .lang-pill:hover {
-    color: var(--color-text-primary);
+    color: var(--text-primary, #F3F4F6);
   }
 
   .lang-pill.active {
-    background: var(--color-surface-1);
-    color: var(--color-accent-brand);
-    border-color: var(--color-border-bright);
-    box-shadow: var(--shadow-depth-sm);
+    background: var(--bg-elevated, #262B36);
+    color: var(--color-accent-brand, #FF5200);
+    border-color: var(--border-strong, #363C4A);
   }
 
   .version-row {
@@ -623,11 +627,11 @@
     align-items: center;
     justify-content: space-between;
     padding: 10px 14px;
-    background: var(--color-surface-2);
-    border: 1px solid var(--color-border-default);
-    border-radius: var(--radius-sm);
-    font-size: 11px;
-    color: var(--color-text-muted);
+    background: var(--bg-well, #20242D);
+    border: 1px solid var(--border-subtle, #272B35);
+    border-radius: var(--radius-sm, 4px);
+    font-size: 11.5px;
+    color: var(--text-secondary, #9CA3AF);
   }
 
   .version-label {
@@ -635,7 +639,75 @@
   }
 
   .version-val {
-    font-family: var(--font-mono);
-    color: var(--color-text-secondary);
+    color: var(--text-primary, #F3F4F6);
+    font-weight: 600;
+  }
+
+  /* In-app confirm overlay */
+  .confirm-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(11, 13, 17, 0.8);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 30;
+  }
+
+  .confirm-box {
+    width: 380px;
+    max-width: calc(100% - 32px);
+    background: var(--bg-panel, #181B21);
+    border: 1px solid var(--border-strong, #363C4A);
+    border-radius: var(--radius-md, 6px);
+    padding: 18px 20px;
+    box-shadow: var(--shadow-depth-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .confirm-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .confirm-header h4 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary, #F3F4F6);
+  }
+
+  .confirm-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary, #9CA3AF);
+    line-height: 1.45;
+  }
+
+  .confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .confirm-cancel-btn {
+    padding: 7px 14px;
+    border-radius: var(--radius-sm, 4px);
+    background: var(--bg-well, #20242D);
+    border: 1px solid var(--border-subtle, #272B35);
+    color: var(--text-secondary, #9CA3AF);
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--font-sans);
+    cursor: pointer;
+  }
+
+  .confirm-cancel-btn:hover {
+    color: var(--text-primary, #F3F4F6);
+    border-color: var(--border-strong, #363C4A);
   }
 </style>

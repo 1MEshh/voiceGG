@@ -10,8 +10,6 @@
     Mic,
     Settings,
     Radio,
-    Minimize2,
-    Power,
   } from '@lucide/svelte';
   import { t } from './i18n';
 
@@ -21,8 +19,6 @@
   export let onSelectTab: (tab: 'mixer' | ChannelId) => void;
   export let onOpenSettings: () => void;
   export let onToggleStreamer: () => void;
-  export let onHideWindow: () => void = () => {};
-  export let onQuitApp: () => void = () => {};
 
   type NavTabId = 'mixer' | 'game' | 'chat' | 'media' | 'aux' | 'mic';
 
@@ -36,15 +32,6 @@
     mic: Mic,
   };
 
-  const tabDisplayLabels: Record<NavTabId, string> = {
-    mixer: 'MIXER',
-    game: 'GAME',
-    chat: 'CHAT',
-    media: 'MEDIA',
-    aux: 'AUX',
-    mic: 'MIC',
-  };
-
   function getTabAccent(tabId: NavTabId): string {
     if (tabId === 'mixer') return '#FF5200';
     return CHANNELS[tabId]?.defaultColor || '#FF5200';
@@ -53,14 +40,14 @@
 
 <header class="top-nav">
   <div class="brand">
-    <div class="sonar-mark">
-      <span class="brand-sonar">SONAR</span>
-      <span class="brand-divider"></span>
-      <span class="brand-voicegg">VOICEGG</span>
+    <div class="brand-mark" dir="ltr">
+      <img src="/logo.svg" alt="" aria-hidden="true" class="brand-logo" width="22" height="22" />
+      <span class="brand-wordmark">VOICE<span class="brand-gg">GG</span></span>
     </div>
+
     {#if activeGame}
       <div class="game-badge" title={$t('nav.auto_game_detected', { game: activeGame })}>
-        <span class="game-dot"></span>
+        <span class="game-dot" aria-hidden="true"></span>
         <span class="game-name">{activeGame}</span>
       </div>
     {/if}
@@ -68,7 +55,7 @@
 
   <nav class="nav-tabs" aria-label={$t('nav.sonar_nav')}>
     {#each tabIds as tabId}
-      {@const label = $t(`nav.${tabId}`) || tabDisplayLabels[tabId]}
+      {@const label = $t(`nav.${tabId}`)}
       {@const accent = getTabAccent(tabId)}
       <button
         type="button"
@@ -82,6 +69,7 @@
         <svelte:component
           this={tabIcons[tabId]}
           size={14}
+          aria-hidden="true"
           color={activeTab === tabId ? accent : 'currentColor'}
         />
         <span>{label}</span>
@@ -95,12 +83,13 @@
       class="streamer-pill"
       class:active={streamerMode}
       on:click={onToggleStreamer}
+      aria-pressed={streamerMode}
       aria-label={$t('nav.toggle_streamer')}
       title={$t('nav.streamer_mode')}
     >
-      <Radio size={13} />
+      <Radio size={13} aria-hidden="true" />
       <span>{$t('nav.streamer_mode_btn')}</span>
-      <span class="pill-led" class:on={streamerMode}></span>
+      <span class="pill-led" class:on={streamerMode} aria-hidden="true"></span>
     </button>
 
     <button
@@ -110,28 +99,7 @@
       aria-label={$t('nav.open_settings')}
       title={$t('nav.settings')}
     >
-      <Settings size={15} />
-    </button>
-
-    <button
-      type="button"
-      class="icon-btn"
-      on:click={onHideWindow}
-      aria-label={$t('nav.minimize_to_bg')}
-      title={$t('nav.minimize_to_bg')}
-    >
-      <Minimize2 size={15} />
-    </button>
-
-    <button
-      type="button"
-      class="quit-btn"
-      on:click={onQuitApp}
-      aria-label={$t('nav.quit_app')}
-      title={$t('nav.quit_desc')}
-    >
-      <Power size={13} />
-      <span>{$t('nav.quit_btn')}</span>
+      <Settings size={15} aria-hidden="true" />
     </button>
   </div>
 </header>
@@ -143,49 +111,82 @@
     justify-content: space-between;
     height: 48px;
     padding: 0 18px;
-    background-color: var(--color-neutral-950, #08090C);
-    border-bottom: 1px solid var(--color-border-default, #232834);
+    background-color: var(--bg-panel, #181B21);
+    border-bottom: 1px solid var(--border-subtle, #272B35);
     user-select: none;
     font-family: var(--font-sans);
     flex-shrink: 0;
+    gap: 12px;
   }
 
   .brand {
     display: flex;
     align-items: center;
     gap: 12px;
+    min-width: 0;
   }
 
-  .sonar-mark {
+  .brand-mark {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
+    direction: ltr;
+    unicode-bidi: isolate;
   }
 
-  .brand-sonar {
+  .brand-logo {
+    width: 22px;
+    height: 22px;
+    display: block;
+    border-radius: 4px;
+  }
+
+  .brand-wordmark {
     font-size: 14px;
     font-weight: 900;
-    letter-spacing: 1.6px;
-    color: var(--color-text-primary, #F8FAFC);
+    letter-spacing: 1.4px;
+    color: var(--text-primary, #F3F4F6);
+    line-height: 1;
   }
 
-  .brand-divider {
-    width: 1px;
-    height: 12px;
-    background: var(--color-border-bright, #2F3646);
-  }
-
-  .brand-voicegg {
-    font-size: 10px;
-    font-weight: 800;
-    letter-spacing: 1.2px;
+  .brand-gg {
     color: var(--color-accent-brand, #FF5200);
+  }
+
+  .game-badge {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-well, #20242D);
+    border: 1px solid rgba(0, 229, 153, 0.35);
+    color: var(--color-channel-game, #00E599);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm, 4px);
+    max-width: 180px;
+  }
+
+  .game-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: var(--color-channel-game, #00E599);
+    flex-shrink: 0;
+  }
+
+  .game-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    letter-spacing: 0.3px;
   }
 
   .nav-tabs {
     display: flex;
     height: 100%;
-    gap: 4px;
+    gap: 2px;
   }
 
   .tab-btn {
@@ -197,84 +198,62 @@
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    color: var(--color-text-muted, #64748B);
+    color: var(--text-secondary, #9CA3AF);
     font-size: 11px;
-    font-weight: 800;
+    font-weight: 700;
     font-family: var(--font-sans);
     cursor: pointer;
     transition: color var(--transition-fast), border-color var(--transition-fast), background-color var(--transition-fast);
-    letter-spacing: 0.7px;
+    letter-spacing: 0.6px;
     text-transform: uppercase;
+    white-space: nowrap;
   }
 
   .tab-btn:hover {
-    color: var(--color-text-primary, #F8FAFC);
-    background-color: rgba(255, 255, 255, 0.02);
+    color: var(--text-primary, #F3F4F6);
+    background-color: var(--bg-well, #20242D);
   }
 
   .tab-btn.active {
-    color: var(--color-text-primary, #F8FAFC);
-    border-bottom: 2px solid var(--tab-accent, #FF5200);
-    background-color: var(--color-surface-1, #12151B);
+    color: var(--text-primary, #F3F4F6);
+    border-bottom-color: var(--tab-accent, #FF5200);
+    background-color: var(--bg-app, #111317);
   }
 
   .actions {
     display: flex;
     gap: 8px;
     align-items: center;
-  }
-
-  .game-badge {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--color-surface-3, #1E232D);
-    border: 1px solid var(--color-border-bright, #2F3646);
-    color: var(--color-channel-game, #00E599);
-    font-size: 10px;
-    font-weight: 800;
-    padding: 3px 8px;
-    text-transform: uppercase;
-    border-radius: var(--radius-sm, 4px);
-    font-family: var(--font-sans);
-  }
-
-  .game-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background-color: var(--color-channel-game, #00E599);
-  }
-
-  .game-name {
-    letter-spacing: 0.5px;
+    flex-shrink: 0;
   }
 
   .streamer-pill {
     display: flex;
     align-items: center;
     gap: 6px;
-    height: 30px;
-    padding: 0 10px;
-    background: var(--color-surface-2, #171B22);
-    border: 1px solid var(--color-border-default, #232834);
+    height: 32px;
+    padding: 0 11px;
+    background: var(--bg-well, #20242D);
+    border: 1px solid var(--border-subtle, #272B35);
     border-radius: var(--radius-sm, 4px);
-    color: var(--color-text-secondary, #94A3B8);
+    color: var(--text-secondary, #9CA3AF);
     font-size: 10px;
-    font-weight: 800;
+    font-weight: 700;
+    font-family: var(--font-sans);
     letter-spacing: 0.5px;
     cursor: pointer;
-    transition: all var(--transition-fast);
+    white-space: nowrap;
+    transition: color var(--transition-fast), border-color var(--transition-fast), background-color var(--transition-fast);
   }
 
   .streamer-pill:hover {
-    color: var(--color-text-primary, #F8FAFC);
-    border-color: var(--color-border-bright, #2F3646);
-    background: var(--color-surface-3, #1E232D);
+    color: var(--text-primary, #F3F4F6);
+    border-color: var(--border-strong, #363C4A);
+    background: var(--bg-elevated, #262B36);
   }
 
   .streamer-pill.active {
-    color: var(--color-text-primary, #F8FAFC);
+    color: var(--text-primary, #F3F4F6);
     border-color: var(--color-accent-brand, #FF5200);
     background: var(--color-accent-brand-subtle);
   }
@@ -283,7 +262,8 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--color-neutral-500, #64748B);
+    background: var(--text-muted, #7C8594);
+    flex-shrink: 0;
   }
 
   .pill-led.on {
@@ -291,45 +271,22 @@
   }
 
   .icon-btn {
-    background: var(--color-surface-2, #171B22);
-    border: 1px solid var(--color-border-default, #232834);
-    color: var(--color-text-secondary, #94A3B8);
+    background: var(--bg-well, #20242D);
+    border: 1px solid var(--border-subtle, #272B35);
+    color: var(--text-secondary, #9CA3AF);
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 30px;
-    height: 30px;
+    width: 32px;
+    height: 32px;
     border-radius: var(--radius-sm, 4px);
     transition: color var(--transition-fast), background-color var(--transition-fast), border-color var(--transition-fast);
   }
 
   .icon-btn:hover {
-    color: var(--color-text-primary, #F8FAFC);
-    background-color: var(--color-surface-hover, #262C38);
-    border-color: var(--color-border-bright, #2F3646);
-  }
-
-  .quit-btn {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 10px;
-    background: var(--color-surface-2, #171B22);
-    border: 1px solid var(--color-border-default, #232834);
-    border-radius: var(--radius-sm, 4px);
-    color: var(--color-text-secondary, #94A3B8);
-    font-size: 11px;
-    font-weight: 700;
-    font-family: var(--font-sans);
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-
-  .quit-btn:hover {
-    color: #F8FAFC;
-    background: var(--color-accent-danger, #EF4444);
-    border-color: var(--color-accent-danger, #EF4444);
+    color: var(--text-primary, #F3F4F6);
+    background-color: var(--bg-elevated, #262B36);
+    border-color: var(--border-strong, #363C4A);
   }
 </style>
