@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 # Ensure ~/.local/bin and ~/.cargo/bin are in PATH for user desktop sessions
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -8,10 +8,10 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 export WEBKIT_DISABLE_DMABUF_RENDERER=1
 
 # VoiceGG Application Launcher
-# Ensures daemon is running, then launches GUI (or terminal status in pre-GUI mode)
+# Ensures daemon is running for current UID, then launches GUI (or terminal status fallback)
 
-# 1. Start daemon if not running
-if ! pgrep -x "voicegg-daemon" > /dev/null 2>&1; then
+# 1. Start daemon if not running for this user
+if ! pgrep -u "$(id -u)" -x "voicegg-daemon" > /dev/null 2>&1; then
     if systemctl --user is-enabled voicegg-daemon.service > /dev/null 2>&1; then
         systemctl --user start voicegg-daemon.service
     else
@@ -30,9 +30,9 @@ elif command -v alacritty > /dev/null 2>&1; then
 elif command -v foot > /dev/null 2>&1; then
     exec foot -T "VoiceGG Audio Suite" bash -c "voicegg status; echo ''; read -n 1 -s -r -p 'Press any key to close...'"
 else
-    # Fallback x-terminal-emulator or notify-send
+    # Fallback notification without failing on non-zero status
     if command -v notify-send > /dev/null 2>&1; then
-        STATUS_OUT=$(voicegg status)
-        notify-send "VoiceGG" "$STATUS_OUT" --icon=voicegg
+        STATUS_OUT="$(voicegg status 2>&1 || true)"
+        notify-send --icon=voicegg -- "VoiceGG" "$STATUS_OUT"
     fi
 fi

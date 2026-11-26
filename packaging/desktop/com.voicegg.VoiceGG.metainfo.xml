@@ -2,22 +2,22 @@
 <component type="desktop-application">
   <id>com.voicegg.VoiceGG</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>GPL-3.0-or-later</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <name>VoiceGG</name>
-  <summary>The SteelSeries Sonar &amp; SteelSeries GG alternative for Linux</summary>
+  <summary>High-performance PipeWire audio mixer, parametric EQ, ChatMix, and AI noise cancellation for Linux</summary>
   <description>
     <p>
-      VoiceGG is a lightweight, zero-latency gaming audio router, 10-band parametric equalizer,
-      and ChatMix controller engineered natively for Linux and PipeWire.
+      VoiceGG is a lightweight, zero-telemetry gaming audio router, 10-band parametric equalizer,
+      ChatMix controller, and studio microphone DSP suite engineered natively in Rust for Linux and PipeWire.
     </p>
     <p>Features include:</p>
     <ul>
-      <li>Virtual dedicated channels for Master, Game, Chat, Media, Aux, and Microphone.</li>
-      <li>Hardware-grade ChatMix slider to balance game sound against voice communications.</li>
+      <li>Dedicated virtual channels for Master, Game, Chat, Media, Aux, Stream Mix, and Microphone.</li>
+      <li>Real-time ChatMix balance slider to blend game audio against voice communications.</li>
       <li>10-band parametric equalizer with calibrated competitive presets for CS2, Apex Legends, Valorant, and more.</li>
-      <li>Studio-grade microphone processing with zero-latency live voice monitoring (sidetone), RNNoise AI noise remover, gate, and dynamic compressor.</li>
-      <li>Minimal resource footprint (~6 MB RAM, 0.0% idle CPU) and 100% offline local privacy with zero telemetry.</li>
-      <li>Full Arabic (RTL) localization with Thmanyah typography.</li>
+      <li>Built-in DeepFilterNet3 AI Noise Cancellation, 12 studio microphone presets, 10-second Mic Test loop auditioning, noise gate, dynamic compressor, and zero-latency live voice monitoring.</li>
+      <li>Minimal resource footprint (~6 MB RAM, 0.0% idle CPU), 100% offline privacy, and safe PipeWire/WirePlumber lifecycle restoration.</li>
+      <li>Full English and Arabic (RTL) localization with optional Thmanyah typography.</li>
     </ul>
   </description>
   <launchable type="desktop-id">com.voicegg.VoiceGG.desktop</launchable>
@@ -30,23 +30,18 @@
     <category>Mixer</category>
   </categories>
   <keywords>
-    <keyword>steelseries</keyword>
-    <keyword>sonar</keyword>
-    <keyword>chatmix</keyword>
     <keyword>pipewire</keyword>
+    <keyword>audio-mixer</keyword>
+    <keyword>chatmix</keyword>
     <keyword>equalizer</keyword>
+    <keyword>noise-cancellation</keyword>
     <keyword>sidetone</keyword>
     <keyword>gaming</keyword>
   </keywords>
   <releases>
-    <release version="2.1.0" date="2026-11-07">
+    <release version="2.0.0" date="2026-11-26">
       <description>
-        <p>VoiceGG 2.1.0 release introducing zero-orphan audio lifecycle, kernel-pipe watchdog, safe tray backgrounding, and hardened security policies.</p>
-      </description>
-    </release>
-    <release version="2.0.0" date="2026-10-13">
-      <description>
-        <p>VoiceGG 2.0 release introducing live microphone monitoring, native PipeWire filter chains, authentic Thmanyah design system, and full Arabic RTL localization.</p>
+        <p>VoiceGG 2.0.0 public release featuring built-in DeepFilterNet3 AI noise cancellation, 12 studio microphone presets, 10-second live Mic Test loop auditioning, hardened SO_PEERCRED Unix socket security, graceful PipeWire/WirePlumber teardown, and multi-distro Linux installation.</p>
       </description>
     </release>
   </releases>

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# VoiceGG Rootless Installer for Arch Linux & Wayland / Hyprland
+# VoiceGG 2.0 Rootless Multi-Distro Installer (Arch, Fedora, Ubuntu/Debian & PipeWire)
 # Repo: https://github.com/1MEshh/voiceGG
-# Can be run directly from cloned repo or piped via curl:
+# Can be run directly from a cloned repo or piped via curl:
 #   curl -fsSL https://raw.githubusercontent.com/1MEshh/voiceGG/main/install.sh | bash
 
 set -euo pipefail
@@ -14,14 +14,135 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 echo "============================================================"
-echo "          VoiceGG Installer (Arch Linux / Wayland)          "
+echo "          VoiceGG 2.0 Installer (Linux / PipeWire)          "
 echo "============================================================"
 echo ""
 
-# 2. Check for Arch Linux environment & PipeWire
-if ! command -v pacman > /dev/null 2>&1; then
-    echo "WARNING: pacman was not detected on this system." >&2
-    echo "VoiceGG is officially developed and tuned for Arch Linux and Arch-based distros." >&2
+# 2. Detect package manager (Arch pacman, Fedora dnf, Ubuntu/Debian apt-get)
+PKG_MGR="unknown"
+if command -v pacman > /dev/null 2>&1; then
+    PKG_MGR="pacman"
+elif command -v dnf > /dev/null 2>&1; then
+    PKG_MGR="dnf"
+elif command -v apt-get > /dev/null 2>&1; then
+    PKG_MGR="apt"
+fi
+
+# 3. Check build and runtime dependencies across distros
+NEEDED_PKGS=()
+add_pkg() {
+    local pkg="$1"
+    local existing
+    for existing in "${NEEDED_PKGS[@]}"; do
+        if [ "$existing" = "$pkg" ]; then
+            return
+        fi
+    done
+    NEEDED_PKGS+=("$pkg")
+}
+
+check_pkg_config() {
+    local pc_name="$1"
+    command -v pkg-config > /dev/null 2>&1 && pkg-config --exists "$pc_name" > /dev/null 2>&1
+}
+
+case "$PKG_MGR" in
+    pacman)
+        command -v git > /dev/null 2>&1 || add_pkg "git"
+        command -v cargo > /dev/null 2>&1 || add_pkg "rust"
+        command -v npm > /dev/null 2>&1 || add_pkg "nodejs"
+        command -v npm > /dev/null 2>&1 || add_pkg "npm"
+        command -v pkg-config > /dev/null 2>&1 || add_pkg "pkgconf"
+        command -v pipewire > /dev/null 2>&1 || add_pkg "pipewire"
+        (command -v pactl > /dev/null 2>&1 && command -v parec > /dev/null 2>&1 && command -v pacat > /dev/null 2>&1) || {
+            add_pkg "pipewire-pulse"
+            add_pkg "libpulse"
+        }
+        check_pkg_config "libpipewire-0.3" || add_pkg "pipewire"
+        check_pkg_config "webkit2gtk-4.1" || add_pkg "webkit2gtk-4.1"
+        check_pkg_config "gtk+-3.0" || add_pkg "gtk3"
+        (check_pkg_config "ayatana-appindicator3-0.1" || pacman -Qi libayatana-appindicator > /dev/null 2>&1) || add_pkg "libayatana-appindicator"
+        ;;
+    dnf)
+        command -v git > /dev/null 2>&1 || add_pkg "git"
+        command -v cargo > /dev/null 2>&1 || add_pkg "cargo"
+        command -v npm > /dev/null 2>&1 || add_pkg "nodejs"
+        command -v npm > /dev/null 2>&1 || add_pkg "npm"
+        command -v pkg-config > /dev/null 2>&1 || add_pkg "pkgconf-pkg-config"
+        command -v pipewire > /dev/null 2>&1 || add_pkg "pipewire"
+        (command -v pactl > /dev/null 2>&1 && command -v parec > /dev/null 2>&1 && command -v pacat > /dev/null 2>&1) || {
+            add_pkg "pipewire-pulseaudio"
+            add_pkg "pulseaudio-utils"
+        }
+        check_pkg_config "libpipewire-0.3" || add_pkg "pipewire-devel"
+        check_pkg_config "webkit2gtk-4.1" || add_pkg "webkit2gtk4.1-devel"
+        check_pkg_config "gtk+-3.0" || add_pkg "gtk3-devel"
+        check_pkg_config "ayatana-appindicator3-0.1" || add_pkg "libayatana-appindicator-gtk3-devel"
+        ;;
+    apt)
+        command -v git > /dev/null 2>&1 || add_pkg "git"
+        command -v cargo > /dev/null 2>&1 || add_pkg "cargo"
+        command -v npm > /dev/null 2>&1 || add_pkg "nodejs"
+        command -v npm > /dev/null 2>&1 || add_pkg "npm"
+        command -v pkg-config > /dev/null 2>&1 || add_pkg "pkg-config"
+        command -v pipewire > /dev/null 2>&1 || add_pkg "pipewire"
+        (command -v pactl > /dev/null 2>&1 && command -v parec > /dev/null 2>&1 && command -v pacat > /dev/null 2>&1) || {
+            add_pkg "pipewire-pulse"
+            add_pkg "pulseaudio-utils"
+        }
+        check_pkg_config "libpipewire-0.3" || {
+            add_pkg "libpipewire-0.3-dev"
+            add_pkg "libspa-0.2-dev"
+        }
+        check_pkg_config "webkit2gtk-4.1" || add_pkg "libwebkit2gtk-4.1-dev"
+        check_pkg_config "gtk+-3.0" || add_pkg "libgtk-3-dev"
+        check_pkg_config "ayatana-appindicator3-0.1" || add_pkg "libayatana-appindicator3-dev"
+        ;;
+    *)
+        echo "WARNING: Unsupported package manager (expected pacman, dnf, or apt-get)." >&2
+        echo "Please ensure the following dependencies are installed:" >&2
+        echo "  git, rust/cargo, nodejs/npm, pkg-config, pipewire, pipewire-pulse," >&2
+        echo "  pactl/parec/pacat (pulseaudio-utils/libpulse), libpipewire-0.3 dev," >&2
+        echo "  webkit2gtk-4.1 dev, gtk3 dev, libayatana-appindicator3 dev." >&2
+        ;;
+esac
+
+if [ ${#NEEDED_PKGS[@]} -gt 0 ]; then
+    echo "==> Missing required build/runtime packages ($PKG_MGR): ${NEEDED_PKGS[*]}"
+    echo ""
+    case "$PKG_MGR" in
+        pacman)
+            read -r -p "Install missing packages now using 'sudo pacman -S --needed'? [y/N] " response </dev/tty || response="n"
+            if [[ "$response" =~ ^([yY][eE][sS]|[yY])$ ]]; then
+                sudo pacman -S --needed "${NEEDED_PKGS[@]}"
+            else
+                echo "Aborted. Please install dependencies manually and re-run:"
+                echo "  sudo pacman -S --needed ${NEEDED_PKGS[*]}"
+                exit 1
+            fi
+            ;;
+        dnf)
+            read -r -p "Install missing packages now using 'sudo dnf install -y'? [y/N] " response </dev/tty || response="n"
+            if [[ "$response" =~ ^([yY][eE][sS]|[yY])$ ]]; then
+                sudo dnf install -y "${NEEDED_PKGS[@]}"
+            else
+                echo "Aborted. Please install dependencies manually and re-run:"
+                echo "  sudo dnf install -y ${NEEDED_PKGS[*]}"
+                exit 1
+            fi
+            ;;
+        apt)
+            read -r -p "Install missing packages now using 'sudo apt-get install -y'? [y/N] " response </dev/tty || response="n"
+            if [[ "$response" =~ ^([yY][eE][sS]|[yY])$ ]]; then
+                sudo apt-get update
+                sudo apt-get install -y "${NEEDED_PKGS[@]}"
+            else
+                echo "Aborted. Please install dependencies manually and re-run:"
+                echo "  sudo apt-get update && sudo apt-get install -y ${NEEDED_PKGS[*]}"
+                exit 1
+            fi
+            ;;
+    esac
 fi
 
 if ! command -v pipewire > /dev/null 2>&1; then
@@ -29,77 +150,25 @@ if ! command -v pipewire > /dev/null 2>&1; then
     exit 1
 fi
 
-# 3. Check build and runtime dependencies
-NEEDED_PKGS=()
-check_pkg() {
-    local cmd="$1"
-    local pkg="$2"
-    if ! command -v "$cmd" > /dev/null 2>&1; then
-        NEEDED_PKGS+=("$pkg")
-    fi
-}
-
-check_pkg git git
-check_pkg cargo rust
-check_pkg npm nodejs
-check_pkg pkg-config pkgconf
-
-# Check for webkit2gtk-4.1 (Tauri 2 requirement)
-if command -v pacman > /dev/null 2>&1; then
-    if ! pacman -Qi webkit2gtk-4.1 > /dev/null 2>&1; then
-        NEEDED_PKGS+=("webkit2gtk-4.1")
-    fi
-fi
-
-if [ ${#NEEDED_PKGS[@]} -gt 0 ]; then
-    echo "==> Missing required build packages: ${NEEDED_PKGS[*]}"
-    echo ""
-    read -r -p "Install missing packages now using 'sudo pacman -S --needed'? [y/N] " response </dev/tty || response="n"
-    if [[ "$response" =~ ^([yY][eE][sS]|[yY])$ ]]; then
-        sudo pacman -S --needed "${NEEDED_PKGS[@]}"
-    else
-        echo "Aborted. Please install dependencies manually and run the installer again:"
-        echo "  sudo pacman -S --needed ${NEEDED_PKGS[*]}"
+for required_cmd in pactl parec pacat; do
+    if ! command -v "$required_cmd" > /dev/null 2>&1; then
+        echo "ERROR: '$required_cmd' is missing. Please install pipewire-pulse and pulseaudio-utils/libpulse." >&2
         exit 1
     fi
+done
+
+echo "==> AI Noise Cancellation (DeepFilterNet3) is built directly into VoiceGG 2.0 (no external LADSPA plugins required)."
+
+if command -v fc-list > /dev/null 2>&1 && ! fc-list : family 2>/dev/null | grep -iq "thmanyah"; then
+    echo "  [INFO] Thmanyah typography not detected (optional for Arabic UI)."
+    echo "         Download from https://font.thmanyah.com/ and extract to ~/.local/share/fonts/."
 fi
 
-# 3b. Optional DSP Plugins & Font Guidance
-echo "==> Checking optional audio DSP plugins..."
-HAS_RNNOISE=0
-if [ -f "/usr/lib/ladspa/librnnoise_ladspa.so" ] || [ -f "/usr/lib64/ladspa/librnnoise_ladspa.so" ]; then
-    HAS_RNNOISE=1
-fi
-
-if [ "$HAS_RNNOISE" -eq 0 ]; then
-    echo "  [INFO] librnnoise_ladspa.so was not found."
-    echo "         To enable AI Noise Cancellation in VoiceGG, install 'noise-suppression-for-voice'."
-    if command -v yay > /dev/null 2>&1; then
-        read -r -p "         Install 'noise-suppression-for-voice' via yay now? [y/N] " rn_res </dev/tty || rn_res="n"
-        if [[ "$rn_res" =~ ^([yY][eE][sS]|[yY])$ ]]; then
-            yay -S --needed noise-suppression-for-voice || true
-        fi
-    elif command -v paru > /dev/null 2>&1; then
-        read -r -p "         Install 'noise-suppression-for-voice' via paru now? [y/N] " rn_res </dev/tty || rn_res="n"
-        if [[ "$rn_res" =~ ^([yY][eE][sS]|[yY])$ ]]; then
-            paru -S --needed noise-suppression-for-voice || true
-        fi
-    else
-        echo "         (Install via your AUR helper: yay -S noise-suppression-for-voice)"
-    fi
-fi
-
-if ! fc-list : family 2>/dev/null | grep -iq "thmanyah"; then
-    echo "  [INFO] Thmanyah (ثمانية) typography not detected."
-    echo "         To use the official Thmanyah font, download it from https://font.thmanyah.com/"
-    echo "         and extract to ~/.local/share/fonts/. VoiceGG will use it automatically."
-fi
-
-# 4. Determine repository source (local or clone into temporary directory)
+# 4. Determine repository source (local workspace or clone into temporary directory)
 TEMP_DIR=""
 cleanup() {
     if [ -n "$TEMP_DIR" ] && [ -d "$TEMP_DIR" ]; then
-        rm -rf "$TEMP_DIR"
+        rm -rf -- "$TEMP_DIR"
     fi
 }
 trap cleanup EXIT
@@ -148,9 +217,14 @@ if [ -f "$ROOT_DIR/target/release/voicegg-gui" ]; then
 fi
 install -m 755 "$ROOT_DIR/scripts/voicegg-launcher" "$BIN_DIR/voicegg-launcher"
 
-# Install desktop entry, icon, and systemd unit
+# Install desktop entry (with explicit Exec path), icon, and systemd unit
 echo "==> Installing desktop entry and assets..."
-install -m 644 "$ROOT_DIR/packaging/voicegg.desktop" "$APP_DIR/voicegg.desktop"
+awk -v exec_path="$BIN_DIR/voicegg-launcher" '
+    /^Exec=/ { print "Exec=" exec_path; next }
+    { print }
+' "$ROOT_DIR/packaging/voicegg.desktop" > "$APP_DIR/voicegg.desktop"
+chmod 644 "$APP_DIR/voicegg.desktop"
+
 install -m 644 "$ROOT_DIR/packaging/icons/voicegg.svg" "$ICON_DIR/voicegg.svg"
 install -m 644 "$ROOT_DIR/packaging/systemd/voicegg-daemon.service" "$SYSTEMD_DIR/voicegg-daemon.service"
 
@@ -189,7 +263,7 @@ systemctl --user daemon-reload || true
 
 echo ""
 echo "============================================================"
-echo "  VoiceGG successfully installed!"
+echo "  VoiceGG 2.0 successfully installed!"
 echo ""
 echo "  How to use:"
 echo "    - Launch GUI:          voicegg-launcher (or search in Rofi/Wofi)"

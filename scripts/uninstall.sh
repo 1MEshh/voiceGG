@@ -26,8 +26,8 @@ fi
 echo "==> Stopping VoiceGG daemon and background services..."
 systemctl --user stop voicegg-daemon.service > /dev/null 2>&1 || true
 systemctl --user disable voicegg-daemon.service > /dev/null 2>&1 || true
-pkill -x voicegg-daemon > /dev/null 2>&1 || true
-pkill -x voicegg-gui > /dev/null 2>&1 || true
+pkill -u "$(id -u)" -x voicegg-daemon > /dev/null 2>&1 || true
+pkill -u "$(id -u)" -x voicegg-gui > /dev/null 2>&1 || true
 
 # 3. Remove installed files according to manifest or safe fallback list
 MANIFEST="$HOME/.local/share/voicegg/installed-files"
@@ -46,31 +46,58 @@ else
         "$HOME/.local/bin/voicegg-gui"
         "$HOME/.local/bin/voicegg-launcher"
         "$HOME/.local/bin/voicegg-uninstall"
+        "$HOME/.local/bin/waybar-voicegg.sh"
         "$HOME/.local/share/applications/voicegg.desktop"
         "$HOME/.local/share/icons/hicolor/scalable/apps/voicegg.svg"
         "$HOME/.config/systemd/user/voicegg-daemon.service"
     )
 fi
 
+LOCAL_ROOT="$(realpath -m -- "$HOME/.local")"
+SYSTEMD_ROOT="$(realpath -m -- "$HOME/.config/systemd/user")"
+
 echo "==> Removing installed files..."
 for file in "${FILES_TO_REMOVE[@]}"; do
-    # Strict safety guard: never remove anything outside $HOME/.local or $HOME/.config
+    # Strict path-traversal & prefix guard:
+    # 1. Must be an absolute path with zero '..' path components
     case "$file" in
-        "$HOME/.local/"*|"$HOME/.config/systemd/user/"*)
+        /*) ;;
+        *)
+            echo "    SKIPPED non-absolute path: $file" >&2
+            continue
+            ;;
+    esac
+    case "$file" in
+        *"/../"*|*"/.."|"../"*|"..")
+            echo "    SKIPPED path traversal attempt: $file" >&2
+            continue
+            ;;
+    esac
+
+    base="$(basename -- "$file")"
+    if [ -z "$base" ] || [ "$base" = "." ] || [ "$base" = ".." ]; then
+        echo "    SKIPPED invalid target filename: $file" >&2
+        continue
+    fi
+
+    # 2. Canonicalize parent directory and verify it lives strictly within $HOME/.local or $HOME/.config/systemd/user
+    canon_parent="$(realpath -m -- "$(dirname -- "$file")")"
+    case "$canon_parent" in
+        "$LOCAL_ROOT"|"$LOCAL_ROOT/"*|"$SYSTEMD_ROOT"|"$SYSTEMD_ROOT/"*)
             if [ -f "$file" ] || [ -L "$file" ]; then
-                rm -f "$file"
+                rm -f -- "$file"
                 echo "    Removed: $file"
             fi
             ;;
         *)
-            echo "    SKIPPED unsafe path: $file" >&2
+            echo "    SKIPPED unsafe path outside allowed directories: $file" >&2
             ;;
     esac
 done
 
-# Remove manifest directory and runtime socket
-rm -rf "$HOME/.local/share/voicegg" 2>/dev/null || true
-rm -rf "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/voicegg" 2>/dev/null || true
+# Remove manifest directory and per-UID runtime socket directory
+rm -rf -- "$HOME/.local/share/voicegg" 2>/dev/null || true
+rm -rf -- "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/voicegg" 2>/dev/null || true
 
 # 4. Handle configuration and custom presets
 CONFIG_DIR="$HOME/.config/voicegg"
@@ -88,7 +115,7 @@ fi
 
 if [ "$PURGE" = true ] && [ -d "$CONFIG_DIR" ]; then
     echo "==> Purging configuration in $CONFIG_DIR..."
-    rm -rf "$CONFIG_DIR"
+    rm -rf -- "$CONFIG_DIR"
 else
     if [ -d "$CONFIG_DIR" ]; then
         echo "==> Preserved configuration directory ($CONFIG_DIR)."

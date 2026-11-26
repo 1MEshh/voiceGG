@@ -1,11 +1,12 @@
 [Desktop Entry]
 Name=VoiceGG
 GenericName=Audio Mixer & DSP Suite
-Comment=High-performance gaming audio router, parametric EQ, and ChatMix for Arch Linux & Hyprland
+Comment=High-performance PipeWire audio router, 10-band parametric EQ, ChatMix, and AI noise cancellation
 Exec=voicegg-launcher
 Icon=voicegg
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Mixer;
-Keywords=audio;mixer;equalizer;sonar;chatmix;pipewire;sound;gaming;
+Keywords=audio;mixer;equalizer;chatmix;pipewire;sound;gaming;noise-cancellation;
 StartupNotify=true
+StartupWMClass=voicegg-gui

@@ -1,10 +1,10 @@
 {
   "custom/voicegg": {
     "format": "{}",
-    "exec": "$HOME/.local/bin/waybar-voicegg.sh",
+    "exec": "voicegg status --waybar",
     "return-type": "json",
     "interval": 2,
-    "on-click": "voicegg-gui",
+    "on-click": "voicegg-launcher",
     "on-click-middle": "voicegg ctl cycle-preset game",
     "on-click-right": "voicegg ctl mute mic toggle",
     "tooltip": true
